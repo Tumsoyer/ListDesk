@@ -7,7 +7,7 @@
 #![allow(unsafe_code)]
 
 use std::os::windows::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -21,9 +21,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::settings::IconSize;
+use crate::shell_items::NewDoc;
 
 /// 菜单里由本项目处理的命令。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     None,
     Open,
@@ -34,6 +35,9 @@ pub enum Action {
     Repair,
     Quit,
     NewFolder,
+    NewDocument(NewDoc),
+    Deleted(PathBuf),
+    UndoDelete,
     SetIconSize(IconSize),
 }
 
@@ -52,8 +56,13 @@ const CMD_SIZE_SMALL: usize = 0x8020;
 const CMD_SIZE_MEDIUM: usize = 0x8021;
 const CMD_SIZE_LARGE: usize = 0x8022;
 const CMD_NEW_FOLDER: usize = 0x8030;
-const CMD_DISPLAY_SETTINGS: usize = 0x8031;
-const CMD_PERSONALIZE: usize = 0x8032;
+const CMD_NEW_TEXT: usize = 0x8031;
+const CMD_NEW_WORD: usize = 0x8032;
+const CMD_NEW_EXCEL: usize = 0x8033;
+const CMD_NEW_POWERPOINT: usize = 0x8034;
+const CMD_UNDO_DELETE: usize = 0x8035;
+const CMD_DISPLAY_SETTINGS: usize = 0x8036;
+const CMD_PERSONALIZE: usize = 0x8037;
 
 /// 显示桌面项或桌面背景的菜单。`path` 是项路径；`background` 为 true 时显示空白菜单。
 pub fn show(
@@ -62,9 +71,10 @@ pub fn show(
     owner: HWND,
     writable: bool,
     icon_size: IconSize,
+    can_undo: bool,
 ) -> Action {
     if background {
-        show_background_menu(owner, writable, icon_size)
+        show_background_menu(owner, writable, icon_size, can_undo)
     } else {
         show_item_menu(path, owner, writable)
     }
@@ -108,8 +118,11 @@ fn show_item_menu(path: &Path, owner: HWND, writable: bool) -> Action {
         CMD_ITEM_COPY => Action::Copy,
         CMD_ITEM_RENAME => Action::Rename,
         CMD_ITEM_DELETE => {
-            delete_to_recycle_bin(path, owner);
-            Action::Refresh
+            if delete_to_recycle_bin(path, owner) {
+                Action::Deleted(path.to_path_buf())
+            } else {
+                Action::None
+            }
         }
         CMD_ITEM_PROPERTIES => {
             shell_execute(owner, "properties", path, None);
@@ -120,7 +133,12 @@ fn show_item_menu(path: &Path, owner: HWND, writable: bool) -> Action {
 }
 
 /// 桌面空白菜单：不加载 Explorer 的视图菜单与第三方 Shell 扩展，弹出没有等待。
-fn show_background_menu(owner: HWND, writable: bool, icon_size: IconSize) -> Action {
+fn show_background_menu(
+    owner: HWND,
+    writable: bool,
+    icon_size: IconSize,
+    can_undo: bool,
+) -> Action {
     // SAFETY: menu 由本函数创建并在返回前销毁。
     let menu = unsafe { CreatePopupMenu() }.ok();
     let Some(menu) = menu else {
@@ -128,8 +146,13 @@ fn show_background_menu(owner: HWND, writable: bool, icon_size: IconSize) -> Act
     };
     // SAFETY: 菜单句柄有效，文案是静态 UTF-16。
     unsafe {
+        if can_undo {
+            let _ = AppendMenuW(menu, MF_STRING, CMD_UNDO_DELETE, w!("撤销删除"));
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        }
         if writable {
             let _ = AppendMenuW(menu, MF_STRING, CMD_NEW_FOLDER, w!("新建文件夹"));
+            append_new_document_menu(menu);
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         }
         let _ = AppendMenuW(menu, MF_STRING, CMD_DISPLAY_SETTINGS, w!("显示设置"));
@@ -142,7 +165,12 @@ fn show_background_menu(owner: HWND, writable: bool, icon_size: IconSize) -> Act
         let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT, w!("退出"));
     }
     match track_menu(menu, owner) {
+        CMD_UNDO_DELETE => Action::UndoDelete,
         CMD_NEW_FOLDER => Action::NewFolder,
+        CMD_NEW_TEXT => Action::NewDocument(NewDoc::Text),
+        CMD_NEW_WORD => Action::NewDocument(NewDoc::Word),
+        CMD_NEW_EXCEL => Action::NewDocument(NewDoc::Excel),
+        CMD_NEW_POWERPOINT => Action::NewDocument(NewDoc::PowerPoint),
         CMD_DISPLAY_SETTINGS => {
             shell_execute(
                 owner,
@@ -168,6 +196,22 @@ fn show_background_menu(owner: HWND, writable: bool, icon_size: IconSize) -> Act
         CMD_SIZE_MEDIUM => Action::SetIconSize(IconSize::Medium),
         CMD_SIZE_LARGE => Action::SetIconSize(IconSize::Large),
         _ => Action::None,
+    }
+}
+
+/// 追加「新建」子菜单：文本文档与 Word / Excel / PowerPoint 空白文档。
+fn append_new_document_menu(menu: windows::Win32::UI::WindowsAndMessaging::HMENU) {
+    // SAFETY: 子菜单句柄有效；父菜单销毁时会一并销毁子菜单。
+    let Some(sub) = (unsafe { CreatePopupMenu() }).ok() else {
+        return;
+    };
+    // SAFETY: 子菜单句柄有效，文案是静态 UTF-16。
+    unsafe {
+        let _ = AppendMenuW(sub, MF_STRING, CMD_NEW_TEXT, w!("文本文档"));
+        let _ = AppendMenuW(sub, MF_STRING, CMD_NEW_WORD, w!("Word 文档"));
+        let _ = AppendMenuW(sub, MF_STRING, CMD_NEW_EXCEL, w!("Excel 工作表"));
+        let _ = AppendMenuW(sub, MF_STRING, CMD_NEW_POWERPOINT, w!("PowerPoint 演示文稿"));
+        let _ = AppendMenuW(menu, MF_POPUP | MF_STRING, sub.0 as usize, w!("新建"));
     }
 }
 
@@ -245,7 +289,7 @@ fn shell_execute(owner: HWND, verb: &str, file: &Path, parameters: Option<&str>)
     }
 }
 
-fn delete_to_recycle_bin(path: &Path, owner: HWND) {
+fn delete_to_recycle_bin(path: &Path, owner: HWND) -> bool {
     // SAFETY: owner 是本进程窗口，文案是静态 UTF-16。
     let answer = unsafe {
         MessageBoxW(
@@ -256,7 +300,7 @@ fn delete_to_recycle_bin(path: &Path, owner: HWND) {
         )
     };
     if answer != IDYES {
-        return;
+        return false;
     }
     let from: Vec<u16> = path.as_os_str().encode_wide().chain([0, 0]).collect();
     // SAFETY: from 以双 NUL 结尾；操作结构在调用期间有效。
@@ -266,7 +310,5 @@ fn delete_to_recycle_bin(path: &Path, owner: HWND) {
     operation.pFrom = PCWSTR(from.as_ptr());
     operation.fFlags = (FOF_ALLOWUNDO.0 | FOF_NOCONFIRMATION.0) as u16;
     // SAFETY: 路径与结构都有效，删除失败由系统自行提示。
-    unsafe {
-        SHFileOperationW(&mut operation);
-    }
+    unsafe { SHFileOperationW(&mut operation) == 0 }
 }

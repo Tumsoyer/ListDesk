@@ -122,6 +122,7 @@ pub struct DesktopApp {
     rename_last_press: Option<(f32, f32, Instant)>,
     rename_blink: Arc<std::sync::atomic::AtomicU64>,
     cut_path: Option<PathBuf>,
+    last_delete: Option<PathBuf>,
     pending_menu: Option<(PathBuf, bool)>,
     last_click: Option<(usize, Instant)>,
     settings: Settings,
@@ -164,6 +165,7 @@ impl DesktopApp {
             rename_last_press: None,
             rename_blink: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             cut_path: None,
+            last_delete: None,
             pending_menu: None,
             last_click: None,
             settings,
@@ -460,6 +462,7 @@ impl DesktopApp {
             windows::Win32::Foundation::HWND(hwnd),
             self.settings.write,
             self.settings.icon_size,
+            self.last_delete.is_some(),
         );
         action_log(&format!("menu_action={action:?}"));
         match action {
@@ -480,6 +483,41 @@ impl DesktopApp {
                         Ok(path) => action_log(&format!("new_folder_ok path={}", path.display())),
                         Err(error) => {
                             action_log(&format!("new_folder_fail error={error}"));
+                        }
+                    }
+                    self.refresh();
+                }
+            }
+            Action::NewDocument(kind) => {
+                if self.settings.write {
+                    match shell_items::create_document(kind) {
+                        Ok(path) => action_log(&format!("new_doc_ok path={}", path.display())),
+                        Err(error) => {
+                            action_log(&format!("new_doc_fail error={error}"));
+                        }
+                    }
+                    self.refresh();
+                }
+            }
+            Action::Deleted(path) => {
+                self.last_delete = Some(path);
+                self.refresh();
+            }
+            Action::UndoDelete => {
+                if let Some(path) = self.last_delete.clone() {
+                    match shell_items::restore_deleted(&path) {
+                        Ok(true) => {
+                            action_log(&format!("undo_delete_ok path={}", path.display()));
+                            self.last_delete = None;
+                        }
+                        Ok(false) => {
+                            action_log(&format!(
+                                "undo_delete_missing path={}",
+                                path.display()
+                            ));
+                        }
+                        Err(error) => {
+                            action_log(&format!("undo_delete_fail error={error}"));
                         }
                     }
                     self.refresh();

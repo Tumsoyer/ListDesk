@@ -38,6 +38,44 @@ pub struct ShellItem {
     pub icon: Option<(u32, u32, Vec<u8>)>,
 }
 
+/// 桌面空白菜单可新建的文档类型；Office 模板随程序内置，未装 Office 也能生成有效文档。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NewDoc {
+    Text,
+    Word,
+    Excel,
+    PowerPoint,
+}
+
+impl NewDoc {
+    fn base_name(self) -> &'static str {
+        match self {
+            Self::Text => "新建文本文档",
+            Self::Word => "新建 Word 文档",
+            Self::Excel => "新建 Excel 工作表",
+            Self::PowerPoint => "新建 PowerPoint 演示文稿",
+        }
+    }
+
+    fn extension(self) -> &'static str {
+        match self {
+            Self::Text => "txt",
+            Self::Word => "docx",
+            Self::Excel => "xlsx",
+            Self::PowerPoint => "pptx",
+        }
+    }
+
+    fn template(self) -> &'static [u8] {
+        match self {
+            Self::Text => &[],
+            Self::Word => include_bytes!("../assets/new/blank.docx"),
+            Self::Excel => include_bytes!("../assets/new/blank.xlsx"),
+            Self::PowerPoint => include_bytes!("../assets/new/blank.pptx"),
+        }
+    }
+}
+
 /// 当前用户与公共桌面的目录列表，用于文件监视。
 pub fn desktop_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
@@ -543,6 +581,91 @@ pub fn drop_files(paths: &[PathBuf]) -> std::io::Result<Vec<PathBuf>> {
         copied.push(target);
     }
     Ok(copied)
+}
+
+/// 在桌面创建指定类型的空文档，同名时追加序号。Office 文档使用内置空白模板。
+pub fn create_document(kind: NewDoc) -> std::io::Result<PathBuf> {
+    let dir = desktop_dir().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::NotFound, "找不到桌面目录")
+    })?;
+    let name = format!("{}.{}", kind.base_name(), kind.extension());
+    let path = unique_path(&dir.join(name));
+    std::fs::write(&path, kind.template())?;
+    Ok(path)
+}
+
+/// 从回收站按原始路径找回最近删除的项。
+pub fn restore_deleted(original: &Path) -> std::io::Result<bool> {
+    let Some(root) = std::env::var_os("SystemDrive")
+        .map(|drive| PathBuf::from(drive).join("$Recycle.Bin"))
+    else {
+        return Ok(false);
+    };
+    let Ok(users) = std::fs::read_dir(&root) else {
+        return Ok(false);
+    };
+    for user in users.flatten() {
+        let Ok(entries) = std::fs::read_dir(user.path()) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.starts_with("$I") {
+                continue;
+            }
+            let info_path = entry.path();
+            let Ok(info) = std::fs::read(&info_path) else {
+                continue;
+            };
+            let Some(path) = recycle_original_path(&info) else {
+                continue;
+            };
+            if !path.to_string_lossy().eq_ignore_ascii_case(&original.to_string_lossy()) {
+                continue;
+            }
+            let data_name = format!("$R{}", &name[2..]);
+            let data_path = user.path().join(data_name);
+            if !data_path.exists() || original.exists() {
+                continue;
+            }
+            if let Some(parent) = original.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            if std::fs::rename(&data_path, original).is_err() {
+                std::fs::copy(&data_path, original)?;
+                let _ = std::fs::remove_file(&data_path);
+            }
+            let _ = std::fs::remove_file(&info_path);
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// 解析回收站 `$I` 元数据里的原始路径；格式为版本、大小、删除时间、路径长度、UTF-16 路径。
+fn recycle_original_path(info: &[u8]) -> Option<PathBuf> {
+    if info.len() < 28 {
+        return None;
+    }
+    let version = u64::from_le_bytes(info.get(0..8)?.try_into().ok()?);
+    if version != 1 && version != 2 {
+        return None;
+    }
+    let chars = u32::from_le_bytes(info.get(24..28)?.try_into().ok()?) as usize;
+    if chars == 0 || chars > 32_768 {
+        return None;
+    }
+    let end = 28usize.checked_add(chars.checked_mul(2)?)?;
+    let units: Vec<u16> = info
+        .get(28..end)?
+        .chunks_exact(2)
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .collect();
+    let len = units.iter().position(|unit| *unit == 0).unwrap_or(units.len());
+    if len == 0 {
+        return None;
+    }
+    Some(PathBuf::from(String::from_utf16_lossy(&units[..len])))
 }
 
 /// 在桌面创建「新建文件夹」，同名时追加序号。
