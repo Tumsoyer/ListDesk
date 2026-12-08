@@ -6,7 +6,8 @@ use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 use cpui::{
-    App, AppControl, Bitmap, Color, Font, Frame, Key, KeyCode, Rect, Sizing, Ui, Waker, Window,
+    App, AppControl, Bitmap, Color, Font, Frame, Key, KeyCode, Rect, Sizing, TextDirection, Ui,
+    Waker, Window,
 };
 
 use crate::clipboard;
@@ -113,6 +114,7 @@ pub struct DesktopApp {
     rename_caret: usize,
     rename_anchor: usize,
     rename_epoch: Instant,
+    rename_hit: Option<(Rect, Vec<f32>)>,
     rename_blink: Arc<std::sync::atomic::AtomicU64>,
     cut_path: Option<PathBuf>,
     pending_menu: Option<(PathBuf, bool)>,
@@ -149,6 +151,7 @@ impl DesktopApp {
             rename_caret: 0,
             rename_anchor: 0,
             rename_epoch: Instant::now(),
+            rename_hit: None,
             rename_blink: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             cut_path: None,
             pending_menu: None,
@@ -325,18 +328,32 @@ impl DesktopApp {
         self.rename_epoch = Instant::now();
     }
 
-    /// 点在重命名框内时定位光标，不提交也不重新选中图标。
+    /// 点在重命名框内时按真实字形位置定位光标，不提交也不重新选中图标。
     fn rename_caret_at(&self, point: (f32, f32)) -> Option<usize> {
-        let (index, name) = self.renaming.as_ref()?;
-        let tile = self.tiles.iter().find(|tile| tile.index == *index)?;
-        let width =
-            ((name.chars().count() + self.preedit.chars().count()) as f32 * 8.0 + 18.0).max(72.0);
-        let left = tile.x + 22.0;
-        if point.0 < left || point.0 > left + width || point.1 < tile.y || point.1 > tile.y + 20.0 {
+        let (_, name) = self.renaming.as_ref()?;
+        let (box_rect, offsets) = self.rename_hit.as_ref()?;
+        let name_len = name.chars().count();
+        if offsets.len() != name_len + 1 {
             return None;
         }
-        let caret = ((point.0 - (left + 3.0)) / 8.0).round().max(0.0) as usize;
-        Some(caret.min(name.chars().count()))
+        if point.0 < box_rect.x
+            || point.0 > box_rect.x + box_rect.w
+            || point.1 < box_rect.y
+            || point.1 > box_rect.y + box_rect.h
+        {
+            return None;
+        }
+        let relative = point.0 - (box_rect.x + 3.0);
+        let mut best = 0;
+        let mut best_distance = f32::MAX;
+        for (index, offset) in offsets.iter().enumerate() {
+            let distance = (offset - relative).abs();
+            if distance < best_distance {
+                best_distance = distance;
+                best = index;
+            }
+        }
+        Some(best)
     }
 
     fn process_drops(&mut self) {
@@ -648,10 +665,14 @@ impl App for DesktopApp {
                 && let Some(tile) = self.tiles.iter().find(|tile| tile.index == *index)
             {
                 let caret = self.rename_caret.min(name.chars().count());
-                let offset = 3.0 + (caret + self.preedit.chars().count()) as f32 * 8.0;
+                let offset = self
+                    .rename_hit
+                    .as_ref()
+                    .and_then(|(_, offsets)| offsets.get(caret).copied())
+                    .unwrap_or(caret as f32 * 8.0);
                 ui.set_ime_caret(
                     &area,
-                    Rect::new(tile.x + 22.0 + offset, tile.y + 2.0, 1.0, 16.0),
+                    Rect::new(tile.x + 22.0 + 3.0 + offset, tile.y + 2.0, 1.0, 16.0),
                 );
             }
         });
@@ -669,6 +690,7 @@ impl App for DesktopApp {
         }
         let clip = rect;
         let font = Font::ui(12.0);
+        self.rename_hit = None;
         for (tile, item) in self.tiles.iter().zip(self.items.iter()) {
             if self.selected == Some(tile.index) {
                 frame.rounded(
@@ -716,9 +738,22 @@ impl App for DesktopApp {
                 let name_len = name.chars().count();
                 let caret = self.rename_caret.min(name_len);
                 let selection = self.rename_selection();
-                let selection = (selection.0.min(name_len), selection.1.min(name_len));
-                let preedit_len = self.preedit.chars().count();
-                let box_width = ((name_len + preedit_len) as f32 * 8.0 + 18.0).max(72.0);
+                let (selected_from, selected_to) =
+                    (selection.0.min(name_len), selection.1.min(name_len));
+                let text_start = text_x + 3.0;
+                // 用真实字形位置定位选区、光标与点击命中，和原生输入框一致。
+                let mut offsets = Vec::with_capacity(name_len + 1);
+                for index in 0..=name_len {
+                    let byte = byte_at(name, index);
+                    offsets.push(frame.caret_x(font, name, TextDirection::Ltr, byte));
+                }
+                let name_width = offsets[name_len];
+                let preedit_width = if self.preedit.is_empty() {
+                    0.0
+                } else {
+                    frame.measure(font, &self.preedit)
+                };
+                let box_width = (3.0 + name_width + preedit_width + 15.0).max(72.0);
                 let box_height = 20.0;
                 frame.rect(
                     Rect::new(text_x, tile.y, box_width, box_height),
@@ -735,13 +770,19 @@ impl App for DesktopApp {
                     Rect::new(text_x + box_width - 1.0, tile.y, 1.0, box_height),
                     border,
                 );
-                // 与资源管理器一致：选中段蓝底白字。
-                if selection.0 != selection.1 {
+                // 与资源管理器一致：选中段蓝底白字。IME 组合文字插在光标处，
+                // 光标之后的文字整体右移。
+                let shift = if selected_from >= caret {
+                    preedit_width
+                } else {
+                    0.0
+                };
+                if selected_from < selected_to {
                     frame.rect(
                         Rect::new(
-                            text_x + 3.0 + selection.0 as f32 * 8.0,
+                            text_start + offsets[selected_from] + shift,
                             tile.y + 2.0,
-                            (selection.1 - selection.0) as f32 * 8.0,
+                            offsets[selected_to] - offsets[selected_from],
                             17.0,
                         ),
                         border,
@@ -758,21 +799,21 @@ impl App for DesktopApp {
                         Color::hex(0x000000),
                         clip,
                     );
-                    let selected_from = from.max(selection.0);
-                    let selected_to = to.min(selection.1);
-                    if selected_from < selected_to {
+                    let white_from = from.max(selected_from);
+                    let white_to = to.min(selected_to);
+                    if white_from < white_to {
                         frame.text(
                             font,
-                            (x + (selected_from - from) as f32 * 8.0, baseline + 2.0),
-                            char_slice(name, selected_from, selected_to),
+                            (x + offsets[white_from] - offsets[from], baseline + 2.0),
+                            char_slice(name, white_from, white_to),
                             Color::hex(0xffffff),
                             clip,
                         );
                     }
                 };
-                draw_segment(frame, 0, caret, text_x + 3.0);
-                let preedit_x = text_x + 3.0 + caret as f32 * 8.0;
-                if preedit_len > 0 {
+                draw_segment(frame, 0, caret, text_start);
+                let preedit_x = text_start + offsets[caret];
+                if preedit_width > 0.0 {
                     frame.text(
                         font,
                         (preedit_x, baseline + 2.0),
@@ -781,23 +822,21 @@ impl App for DesktopApp {
                         clip,
                     );
                     frame.rect(
-                        Rect::new(preedit_x, baseline + 13.0, preedit_len as f32 * 8.0, 1.0),
+                        Rect::new(preedit_x, baseline + 13.0, preedit_width, 1.0),
                         Color::hex(0x1d4ed8),
                     );
                 }
-                draw_segment(frame, caret, name_len, preedit_x + preedit_len as f32 * 8.0);
-                // 光标与原生一致：1px 竖线，约 530ms 闪一次，操作后立即显示。
+                draw_segment(frame, caret, name_len, preedit_x + preedit_width);
+                // 光标与原生一致：1 物理像素竖线，约 530ms 闪一次，操作后立即显示。
                 if self.rename_epoch.elapsed().as_millis() / 530 % 2 == 0 {
+                    let scale = frame.scale();
+                    let caret_left = ((preedit_x + preedit_width) * scale).round() / scale;
                     frame.rect(
-                        Rect::new(
-                            preedit_x + preedit_len as f32 * 8.0,
-                            tile.y + 3.0,
-                            1.0,
-                            15.0,
-                        ),
+                        Rect::new(caret_left, tile.y + 3.0, 1.0 / scale, 15.0),
                         Color::hex(0x111827),
                     );
                 }
+                self.rename_hit = Some((Rect::new(text_x, tile.y, box_width, box_height), offsets));
             }
         }
     }
@@ -912,6 +951,14 @@ mod tests {
         snapshot.pixels[y as usize * snapshot.width as usize + x as usize] & 0x00ff_ffff
     }
 
+    /// 光标是 1px 黑线，位置可能落在两个像素之间；在附近找暗色像素。
+    fn dark_near(target: &Offscreen, x: f32, y: f32) -> bool {
+        (-2..=2).any(|dx| {
+            let value = pixel(target, x + dx as f32, y);
+            (value >> 16) & 0xff < 0x40 && (value >> 8) & 0xff < 0x40 && value & 0xff < 0x40
+        })
+    }
+
     #[test]
     fn rename_starts_with_the_base_name_selected() {
         let mut app = app();
@@ -957,12 +1004,14 @@ mod tests {
         assert_eq!(name, "est.tX");
         assert_eq!(app.rename_selection(), (6, 6));
 
-        // 点击输入框内定位光标。
+        // 点击输入框内按真实字形位置定位光标。
         app.renaming = Some((0, name));
-        let tile = app.tiles[0];
-        let point = (tile.x + 22.0 + 3.0 + 1.6 * 8.0, tile.y + 8.0);
-        assert_eq!(app.rename_caret_at(point), Some(2));
-        assert_eq!(app.rename_caret_at((tile.x + 900.0, tile.y + 8.0)), None);
+        app.rename_hit = Some((
+            Rect::new(100.0, 40.0, 100.0, 20.0),
+            vec![0.0, 6.0, 12.0, 18.0, 24.0, 30.0, 36.0],
+        ));
+        assert_eq!(app.rename_caret_at((115.8, 50.0)), Some(2));
+        assert_eq!(app.rename_caret_at((300.0, 50.0)), None);
     }
 
     #[test]
@@ -972,25 +1021,24 @@ mod tests {
         app.start_rename();
         app.rename_epoch = Instant::now();
 
-        let tile = app.tiles[0];
-        let left = tile.x + 22.0 + 3.0;
-        let selected_x = left + 4.0;
-        let caret_x = left + 4.0 * 8.0;
-        let box_x = left + 6.0 * 8.0;
-        let y = tile.y + 4.0;
-
         let mut target = Offscreen::new(420.0, 300.0, 1.0).unwrap();
         let mut ctx = Context::new(Theme::dark());
         ctx.frame(&mut target, &mut app);
+        let (box_rect, offsets) = app.rename_hit.clone().unwrap();
+        let left = box_rect.x + 3.0;
+        let selected_x = left + offsets[1];
+        let caret_x = left + offsets[4];
+        let box_x = left + offsets[6];
+        let y = box_rect.y + 4.0;
         assert_eq!(pixel(&target, selected_x, y), 0x2563eb);
-        assert_eq!(pixel(&target, caret_x, y), 0x111827);
+        assert!(dark_near(&target, caret_x, y));
         assert_eq!(pixel(&target, box_x, y), 0xffffff);
 
         // 半个周期后光标隐藏，选区仍在。
         app.rename_epoch = Instant::now() - std::time::Duration::from_millis(600);
         target.invalidate();
         ctx.frame(&mut target, &mut app);
-        assert_eq!(pixel(&target, caret_x, y), 0xffffff);
+        assert!(!dark_near(&target, caret_x, y));
         assert_eq!(pixel(&target, selected_x, y), 0x2563eb);
     }
 }
