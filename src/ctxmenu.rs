@@ -6,22 +6,20 @@
 
 #![allow(unsafe_code)]
 
-use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::UI::Shell::{
-    FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, SHFileOperationW, SHFILEOPSTRUCTW, ShellExecuteW,
-};
+use windows::Win32::UI::Shell::{ShellExecuteW,};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, IDYES, MB_ICONQUESTION, MB_YESNO,
     MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MessageBoxW, PostMessageW, SW_SHOWNORMAL,
     SetForegroundWindow, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_NULL,
 };
 
+use crate::clipboard;
 use crate::settings::IconSize;
-use crate::shell_items::NewDoc;
+use crate::shell_items::{self, NewDoc};
 
 /// 菜单里由本项目处理的命令。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,6 +36,7 @@ pub enum Action {
     NewDocument(NewDoc),
     Deleted(PathBuf),
     UndoDelete,
+    RedoDelete,
     SetIconSize(IconSize),
 }
 
@@ -52,6 +51,8 @@ const CMD_ITEM_COPY: usize = 0x8013;
 const CMD_ITEM_RENAME: usize = 0x8014;
 const CMD_ITEM_DELETE: usize = 0x8015;
 const CMD_ITEM_PROPERTIES: usize = 0x8016;
+const CMD_ITEM_COPY_PATH: usize = 0x8017;
+const CMD_EMPTY_RECYCLE_BIN: usize = 0x8018;
 const CMD_SIZE_SMALL: usize = 0x8020;
 const CMD_SIZE_MEDIUM: usize = 0x8021;
 const CMD_SIZE_LARGE: usize = 0x8022;
@@ -61,6 +62,7 @@ const CMD_NEW_WORD: usize = 0x8032;
 const CMD_NEW_EXCEL: usize = 0x8033;
 const CMD_NEW_POWERPOINT: usize = 0x8034;
 const CMD_UNDO_DELETE: usize = 0x8035;
+const CMD_REDO_DELETE: usize = 0x8038;
 const CMD_DISPLAY_SETTINGS: usize = 0x8036;
 const CMD_PERSONALIZE: usize = 0x8037;
 
@@ -72,25 +74,34 @@ pub fn show(
     writable: bool,
     icon_size: IconSize,
     can_undo: bool,
+    can_redo: bool,
+    position: Option<(f32, f32)>,
 ) -> Action {
     if background {
-        show_background_menu(owner, writable, icon_size, can_undo)
+        show_background_menu(owner, writable, icon_size, can_undo, can_redo, position)
     } else {
-        show_item_menu(path, owner, writable)
+        show_item_menu(path, owner, writable, position)
     }
 }
 
-fn show_item_menu(path: &Path, owner: HWND, writable: bool) -> Action {
+fn show_item_menu(
+    path: &Path,
+    owner: HWND,
+    writable: bool,
+    position: Option<(f32, f32)>,
+) -> Action {
     // SAFETY: menu 由本函数创建并在返回前销毁。
     let menu = unsafe { CreatePopupMenu() }.ok();
     let Some(menu) = menu else {
         return Action::None;
     };
+    let recycle_bin = path.to_string_lossy() == "::{645FF040-5081-101B-9F08-00AA002F954E}";
     // SAFETY: 菜单句柄有效，文案是静态 UTF-16。
     unsafe {
         let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN, w!("打开"));
         let _ = AppendMenuW(menu, MF_STRING, CMD_ITEM_LOCATION, w!("打开文件所在位置"));
         let _ = AppendMenuW(menu, MF_STRING, CMD_ITEM_RUNAS, w!("以管理员身份运行"));
+        let _ = AppendMenuW(menu, MF_STRING, CMD_ITEM_COPY_PATH, w!("复制路径"));
         if writable {
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(menu, MF_STRING, CMD_ITEM_CUT, w!("剪切"));
@@ -101,8 +112,11 @@ fn show_item_menu(path: &Path, owner: HWND, writable: bool) -> Action {
         }
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, MF_STRING, CMD_ITEM_PROPERTIES, w!("属性"));
+        if recycle_bin {
+            let _ = AppendMenuW(menu, MF_STRING, CMD_EMPTY_RECYCLE_BIN, w!("清空回收站"));
+        }
     }
-    let command = track_menu(menu, owner);
+    let command = track_menu(menu, owner, position);
     match command {
         CMD_OPEN => Action::Open,
         CMD_ITEM_LOCATION => {
@@ -113,6 +127,16 @@ fn show_item_menu(path: &Path, owner: HWND, writable: bool) -> Action {
         CMD_ITEM_RUNAS => {
             shell_execute(owner, "runas", path, None);
             Action::None
+        }
+        CMD_ITEM_COPY_PATH => {
+            clipboard::set_text(&path.display().to_string());
+            Action::None
+        }
+        CMD_EMPTY_RECYCLE_BIN => {
+            if confirm(owner, w!("确定清空回收站吗？"), w!("清空回收站")) {
+                shell_items::empty_recycle_bin(owner.0);
+            }
+            Action::Refresh
         }
         CMD_ITEM_CUT => Action::Cut,
         CMD_ITEM_COPY => Action::Copy,
@@ -138,6 +162,8 @@ fn show_background_menu(
     writable: bool,
     icon_size: IconSize,
     can_undo: bool,
+    can_redo: bool,
+    position: Option<(f32, f32)>,
 ) -> Action {
     // SAFETY: menu 由本函数创建并在返回前销毁。
     let menu = unsafe { CreatePopupMenu() }.ok();
@@ -148,6 +174,11 @@ fn show_background_menu(
     unsafe {
         if can_undo {
             let _ = AppendMenuW(menu, MF_STRING, CMD_UNDO_DELETE, w!("撤销删除"));
+        }
+        if can_redo {
+            let _ = AppendMenuW(menu, MF_STRING, CMD_REDO_DELETE, w!("重做删除"));
+        }
+        if can_undo || can_redo {
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         }
         if writable {
@@ -164,8 +195,9 @@ fn show_background_menu(
         let _ = AppendMenuW(menu, MF_STRING, CMD_REPAIR, w!("修复桌面层级"));
         let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT, w!("退出"));
     }
-    match track_menu(menu, owner) {
+    match track_menu(menu, owner, position) {
         CMD_UNDO_DELETE => Action::UndoDelete,
+        CMD_REDO_DELETE => Action::RedoDelete,
         CMD_NEW_FOLDER => Action::NewFolder,
         CMD_NEW_TEXT => Action::NewDocument(NewDoc::Text),
         CMD_NEW_WORD => Action::NewDocument(NewDoc::Word),
@@ -242,12 +274,22 @@ fn append_size_menu(menu: windows::Win32::UI::WindowsAndMessaging::HMENU, curren
     }
 }
 
-fn track_menu(menu: windows::Win32::UI::WindowsAndMessaging::HMENU, owner: HWND) -> usize {
+fn track_menu(
+    menu: windows::Win32::UI::WindowsAndMessaging::HMENU,
+    owner: HWND,
+    position: Option<(f32, f32)>,
+) -> usize {
     let mut point = windows::Win32::Foundation::POINT::default();
     // SAFETY: point 是本栈变量，owner 是本进程窗口。
     unsafe {
-        let _ = GetCursorPos(&mut point);
+        if position.is_none() {
+            let _ = GetCursorPos(&mut point);
+        }
         let _ = SetForegroundWindow(owner);
+    }
+    if let Some((x, y)) = position {
+        point.x = x as i32;
+        point.y = y as i32;
     }
     // SAFETY: menu 有效；TPM_RETURNCMD 让返回值直接是命令号。
     let command = unsafe {
@@ -290,25 +332,25 @@ fn shell_execute(owner: HWND, verb: &str, file: &Path, parameters: Option<&str>)
 }
 
 fn delete_to_recycle_bin(path: &Path, owner: HWND) -> bool {
+    if !confirm(
+        owner,
+        w!("确定把选中项移到回收站吗？"),
+        w!("删除"),
+    ) {
+        return false;
+    }
+    shell_items::move_to_recycle_bin(path)
+}
+
+fn confirm(owner: HWND, text: PCWSTR, title: PCWSTR) -> bool {
     // SAFETY: owner 是本进程窗口，文案是静态 UTF-16。
     let answer = unsafe {
         MessageBoxW(
             Some(owner),
-            w!("确定把选中项移到回收站吗？"),
-            w!("删除"),
+            text,
+            title,
             MB_YESNO | MB_ICONQUESTION,
         )
     };
-    if answer != IDYES {
-        return false;
-    }
-    let from: Vec<u16> = path.as_os_str().encode_wide().chain([0, 0]).collect();
-    // SAFETY: from 以双 NUL 结尾；操作结构在调用期间有效。
-    let mut operation: SHFILEOPSTRUCTW = unsafe { std::mem::zeroed() };
-    operation.hwnd = owner;
-    operation.wFunc = FO_DELETE;
-    operation.pFrom = PCWSTR(from.as_ptr());
-    operation.fFlags = (FOF_ALLOWUNDO.0 | FOF_NOCONFIRMATION.0) as u16;
-    // SAFETY: 路径与结构都有效，删除失败由系统自行提示。
-    unsafe { SHFileOperationW(&mut operation) == 0 }
+    answer == IDYES
 }

@@ -123,7 +123,14 @@ pub struct DesktopApp {
     rename_blink: Arc<std::sync::atomic::AtomicU64>,
     cut_path: Option<PathBuf>,
     last_delete: Option<PathBuf>,
+    redo_delete: Option<PathBuf>,
+    pending_refresh: bool,
+    pending_shift_delete: bool,
+    pending_properties: bool,
+    pending_copy_path: Option<bool>,
+    pending_icon_size: Option<crate::settings::IconSize>,
     pending_menu: Option<(PathBuf, bool)>,
+    pending_menu_pos: Option<(f32, f32)>,
     last_click: Option<(usize, Instant)>,
     settings: Settings,
     watch: Vec<folderwatch::Watch>,
@@ -166,7 +173,14 @@ impl DesktopApp {
             rename_blink: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             cut_path: None,
             last_delete: None,
+            redo_delete: None,
+            pending_refresh: false,
+            pending_shift_delete: false,
+            pending_properties: false,
+            pending_copy_path: None,
+            pending_icon_size: None,
             pending_menu: None,
+            pending_menu_pos: None,
             last_click: None,
             settings,
             watch: Vec::new(),
@@ -451,10 +465,148 @@ impl DesktopApp {
         }
     }
 
+    fn rows_per_column(&self) -> usize {
+        let Some(first) = self.tiles.first() else {
+            return 1;
+        };
+        self.tiles
+            .iter()
+            .take_while(|tile| tile.index == 0 || tile.x == first.x)
+            .count()
+            .max(1)
+    }
+
+    fn delete_selected(&mut self, permanent: bool) {
+        let Some(index) = self.selected else {
+            return;
+        };
+        let Some(item) = self.items.get(index) else {
+            return;
+        };
+        if item.path.to_string_lossy().starts_with("::") {
+            return;
+        }
+        let path = item.path.clone();
+        if permanent {
+            let hwnd = cover::find_cover_window().unwrap_or(std::ptr::null_mut());
+            // SAFETY: owner 是本进程窗口，文案是静态 UTF-16。
+            let answer = unsafe {
+                windows::Win32::UI::WindowsAndMessaging::MessageBoxW(
+                    Some(windows::Win32::Foundation::HWND(hwnd)),
+                    windows::core::w!("确定永久删除选中项吗？此操作不可撤销。"),
+                    windows::core::w!("永久删除"),
+                    windows::Win32::UI::WindowsAndMessaging::MB_YESNO
+                        | windows::Win32::UI::WindowsAndMessaging::MB_ICONWARNING,
+                )
+            };
+            if answer != windows::Win32::UI::WindowsAndMessaging::IDYES {
+                return;
+            }
+            match shell_items::delete_permanently(&path) {
+                Ok(()) => {
+                    action_log(&format!("delete_permanent_ok path={}", path.display()));
+                    self.last_delete = None;
+                    self.redo_delete = None;
+                }
+                Err(error) => {
+                    action_log(&format!("delete_permanent_fail error={error}"));
+                }
+            }
+        } else if shell_items::move_to_recycle_bin(&path) {
+            action_log(&format!("delete_recycle_ok path={}", path.display()));
+            self.last_delete = Some(path);
+            self.redo_delete = None;
+        }
+        self.refresh();
+    }
+
+    fn undo_delete(&mut self) {
+        let Some(path) = self.last_delete.clone() else {
+            return;
+        };
+        match shell_items::restore_deleted(&path) {
+            Ok(true) => {
+                action_log(&format!("undo_delete_ok path={}", path.display()));
+                self.last_delete = None;
+                self.redo_delete = Some(path);
+            }
+            Ok(false) => action_log(&format!("undo_delete_missing path={}", path.display())),
+            Err(error) => action_log(&format!("undo_delete_fail error={error}")),
+        }
+        self.refresh();
+    }
+
+    fn redo_delete(&mut self) {
+        let Some(path) = self.redo_delete.clone() else {
+            return;
+        };
+        if !path.exists() {
+            action_log(&format!("redo_delete_missing path={}", path.display()));
+            self.redo_delete = None;
+            return;
+        }
+        if shell_items::move_to_recycle_bin(&path) {
+            action_log(&format!("redo_delete_ok path={}", path.display()));
+            self.last_delete = Some(path);
+            self.redo_delete = None;
+            self.refresh();
+        }
+    }
+
+    fn copy_selected_path(&mut self, quoted: bool) {
+        let Some(index) = self.selected else {
+            return;
+        };
+        let Some(item) = self.items.get(index) else {
+            return;
+        };
+        let path = item.path.display().to_string();
+        let text = if quoted {
+            format!("\"{path}\"")
+        } else {
+            path
+        };
+        if clipboard::set_text(&text) {
+            action_log(&format!("copy_path_ok quoted={quoted}"));
+        }
+    }
+
+    fn apply_icon_size(&mut self, size: crate::settings::IconSize) {
+        if self.settings.icon_size == size {
+            return;
+        }
+        self.settings.icon_size = size;
+        action_log(&format!("icon_size_set size={size:?}"));
+        if let Err(error) = self.settings.save() {
+            action_log(&format!("settings_save_fail error={error}"));
+        }
+        self.refresh();
+    }
+
+    fn open_keyboard_menu(&mut self) {
+        if let Some(index) = self.selected {
+            if let Some(item) = self.items.get(index) {
+                let position = self
+                    .tiles
+                    .iter()
+                    .find(|tile| tile.index == index)
+                    .map(|tile| (tile.x + 8.0, tile.y + tile.height));
+                self.pending_menu = Some((item.path.clone(), false));
+                self.pending_menu_pos = position;
+                return;
+            }
+        }
+        if let Some(dir) = shell_items::desktop_dir() {
+            self.pending_menu = Some((dir, true));
+            self.pending_menu_pos = None;
+        }
+    }
+
     fn show_pending_menu(&mut self) {
         let Some((path, background)) = self.pending_menu.take() else {
             return;
         };
+        let position = self.pending_menu_pos.take();
         let hwnd = cover::find_cover_window().unwrap_or(std::ptr::null_mut());
         let action = ctxmenu::show(
             &path,
@@ -463,6 +615,8 @@ impl DesktopApp {
             self.settings.write,
             self.settings.icon_size,
             self.last_delete.is_some(),
+            self.redo_delete.is_some(),
+            position,
         );
         action_log(&format!("menu_action={action:?}"));
         match action {
@@ -501,37 +655,12 @@ impl DesktopApp {
             }
             Action::Deleted(path) => {
                 self.last_delete = Some(path);
+                self.redo_delete = None;
                 self.refresh();
             }
-            Action::UndoDelete => {
-                if let Some(path) = self.last_delete.clone() {
-                    match shell_items::restore_deleted(&path) {
-                        Ok(true) => {
-                            action_log(&format!("undo_delete_ok path={}", path.display()));
-                            self.last_delete = None;
-                        }
-                        Ok(false) => {
-                            action_log(&format!(
-                                "undo_delete_missing path={}",
-                                path.display()
-                            ));
-                        }
-                        Err(error) => {
-                            action_log(&format!("undo_delete_fail error={error}"));
-                        }
-                    }
-                    self.refresh();
-                }
-            }
-            Action::SetIconSize(size) => {
-                if self.settings.icon_size != size {
-                    self.settings.icon_size = size;
-                    if let Err(error) = self.settings.save() {
-                        action_log(&format!("settings_save_fail error={error}"));
-                    }
-                    self.refresh();
-                }
-            }
+            Action::UndoDelete => self.undo_delete(),
+            Action::RedoDelete => self.redo_delete(),
+            Action::SetIconSize(size) => self.apply_icon_size(size),
             Action::None => {}
         }
     }
@@ -684,7 +813,25 @@ impl DesktopApp {
             }
             return;
         }
-        for (key, _) in keys {
+        if std::mem::take(&mut self.pending_shift_delete) {
+            self.delete_selected(true);
+            return;
+        }
+        if std::mem::take(&mut self.pending_properties) {
+            self.show_properties();
+            return;
+        }
+        if let Some(quoted) = self.pending_copy_path.take() {
+            self.copy_selected_path(quoted);
+            return;
+        }
+        if let Some(size) = self.pending_icon_size.take() {
+            self.apply_icon_size(size);
+        }
+        if std::mem::take(&mut self.pending_refresh) {
+            self.refresh();
+        }
+        for (key, shift) in keys {
             match key {
                 Key::Left | Key::Right | Key::Up | Key::Down => {
                     let move_key = match key {
@@ -694,19 +841,39 @@ impl DesktopApp {
                         _ => Move::Down,
                     };
                     let current = self.selected.unwrap_or(0);
-                    let rows = self
-                        .tiles
-                        .iter()
-                        .take_while(|tile| tile.index == 0 || tile.x == self.tiles[0].x)
-                        .count()
-                        .max(1);
                     self.selected = Some(layout::move_index(
                         current,
-                        rows,
+                        self.rows_per_column(),
                         self.items.len(),
                         move_key,
                     ));
                 }
+                Key::Home => {
+                    if !self.items.is_empty() {
+                        self.selected = Some(0);
+                    }
+                }
+                Key::End => {
+                    if !self.items.is_empty() {
+                        self.selected = Some(self.items.len() - 1);
+                    }
+                }
+                Key::PageUp => {
+                    let rows = self.rows_per_column();
+                    let current = self.selected.unwrap_or(0);
+                    self.selected = Some(current.saturating_sub(rows));
+                }
+                Key::PageDown => {
+                    if !self.items.is_empty() {
+                        let rows = self.rows_per_column();
+                        let current = self.selected.unwrap_or(0);
+                        self.selected = Some((current + rows).min(self.items.len() - 1));
+                    }
+                }
+                Key::Delete => self.delete_selected(false),
+                Key::Undo => self.undo_delete(),
+                Key::Redo => self.redo_delete(),
+                Key::F10 if shift => self.open_keyboard_menu(),
                 Key::Enter => self.open_selected(),
                 Key::Copy => self.copy_selected(false),
                 Key::Cut => self.copy_selected(true),
@@ -727,6 +894,17 @@ impl DesktopApp {
         };
         let hwnd = cover::find_cover_window().unwrap_or(std::ptr::null_mut());
         shell_items::open(item, hwnd);
+    }
+
+    fn show_properties(&self) {
+        let Some(index) = self.selected else {
+            return;
+        };
+        let Some(item) = self.items.get(index) else {
+            return;
+        };
+        let hwnd = cover::find_cover_window().unwrap_or(std::ptr::null_mut());
+        shell_items::properties(&item.path, hwnd);
     }
 }
 
@@ -766,6 +944,39 @@ impl App for DesktopApp {
         }
         self.pending_keys
             .extend(input.keys.iter().map(|key| (*key, input.shift)));
+        for shortcut in &input.shortcuts {
+            let mods = shortcut.mods;
+            match shortcut.key {
+                KeyCode::Named(Key::Delete) if mods.shift && !mods.ctrl => {
+                    self.pending_shift_delete = true;
+                }
+                KeyCode::Named(Key::Enter) if mods.alt && !mods.ctrl => {
+                    self.pending_properties = true;
+                }
+                KeyCode::Char('r') if mods.ctrl && !mods.alt => {
+                    self.pending_refresh = true;
+                }
+                KeyCode::Char('c') if mods.ctrl && mods.shift && !mods.alt => {
+                    self.pending_copy_path = Some(false);
+                }
+                KeyCode::Char('c') if mods.ctrl && mods.alt && !mods.shift => {
+                    self.pending_copy_path = Some(true);
+                }
+                KeyCode::Char(c) if mods.ctrl && mods.shift => match c {
+                    '2' | '@' => {
+                        self.pending_icon_size = Some(crate::settings::IconSize::Large);
+                    }
+                    '3' | '#' => {
+                        self.pending_icon_size = Some(crate::settings::IconSize::Medium);
+                    }
+                    '4' | '$' => {
+                        self.pending_icon_size = Some(crate::settings::IconSize::Small);
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
         if input.shortcuts.iter().any(|shortcut| {
             matches!(shortcut.key, KeyCode::Char('v' | 'V'))
                 && (shortcut.mods.ctrl || shortcut.mods.cmd)

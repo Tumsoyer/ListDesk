@@ -12,6 +12,7 @@ use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock,
 use windows_sys::Win32::UI::Shell::DROPFILES;
 
 const CF_HDROP: u32 = 15;
+const CF_UNICODETEXT: u32 = 13;
 const DROPEFFECT_COPY: u32 = 1;
 const DROPEFFECT_MOVE: u32 = 2;
 const PREFERRED_DROP_EFFECT: &str = "Preferred DropEffect";
@@ -41,6 +42,39 @@ pub fn set_files(paths: &[PathBuf], mode: Mode) -> bool {
         }
         let _ = EmptyClipboard();
         let written = write_dropfiles(paths) && write_effect(mode);
+        CloseClipboard();
+        written
+    }
+}
+
+/// 复制路径等纯文本到剪贴板。
+pub fn set_text(text: &str) -> bool {
+    let hwnd = crate::cover::find_cover_window().unwrap_or(ptr::null_mut());
+    let text: Vec<u16> = text.encode_utf16().chain([0]).collect();
+    // SAFETY: 剪贴板打开期间只写入本函数分配的内存，离开前关闭。
+    unsafe {
+        if OpenClipboard(hwnd) == 0 {
+            return false;
+        }
+        let _ = EmptyClipboard();
+        let bytes = text.len() * 2;
+        let handle = GlobalAlloc(GMEM_MOVEABLE, bytes);
+        if handle.is_null() {
+            CloseClipboard();
+            return false;
+        }
+        let base = GlobalLock(handle);
+        if base.is_null() {
+            GlobalFree(handle);
+            CloseClipboard();
+            return false;
+        }
+        ptr::copy_nonoverlapping(text.as_ptr().cast::<u8>(), base.cast::<u8>(), bytes);
+        GlobalUnlock(handle);
+        let written = !SetClipboardData(CF_UNICODETEXT, handle).is_null();
+        if !written {
+            GlobalFree(handle);
+        }
         CloseClipboard();
         written
     }

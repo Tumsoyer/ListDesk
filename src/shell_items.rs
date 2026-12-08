@@ -22,9 +22,11 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows_sys::Win32::UI::Shell::{
-    FOLDERID_Desktop, FOLDERID_PublicDesktop, SHFILEINFOW, SHGFI_DISPLAYNAME, SHGFI_ICON,
-    SHGFI_LARGEICON, SHGFI_PIDL, SHGFI_SMALLICON, SHGFI_SYSICONINDEX, SHGetFileInfoW,
-    SHGetKnownFolderPath, SHParseDisplayName, ShellExecuteW,
+    FOLDERID_Desktop, FOLDERID_PublicDesktop, FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION,
+    SHFILEINFOW, SHFILEOPSTRUCTW, SHGFI_DISPLAYNAME, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_PIDL,
+    SHGFI_SMALLICON, SHGFI_SYSICONINDEX, SHEmptyRecycleBinW, SHERB_NOCONFIRMATION,
+    SHERB_NOPROGRESSUI, SHERB_NOSOUND, SHFileOperationW, SHGetFileInfoW, SHGetKnownFolderPath,
+    SHParseDisplayName, ShellExecuteW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DI_NORMAL, DestroyIcon, DrawIconEx, HICON, SW_SHOWNORMAL,
@@ -566,6 +568,56 @@ pub fn open(item: &ShellItem, hwnd: HWND) {
     }
 }
 
+/// 打开系统「属性」对话框。
+pub fn properties(path: &Path, hwnd: HWND) {
+    let verb: Vec<u16> = "properties\0".encode_utf16().collect();
+    let file = wide(path);
+    // SAFETY: 字符串都以 NUL 结尾，hwnd 可为桌面窗口。
+    unsafe {
+        ShellExecuteW(
+            hwnd,
+            verb.as_ptr(),
+            file.as_ptr(),
+            ptr::null(),
+            ptr::null(),
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
+/// 移到回收站（不弹确认框，确认由调用方负责）。
+pub fn move_to_recycle_bin(path: &Path) -> bool {
+    let from: Vec<u16> = path.as_os_str().encode_wide().chain([0, 0]).collect();
+    // SAFETY: from 以双 NUL 结尾；操作结构在调用期间有效。
+    let mut operation: SHFILEOPSTRUCTW = unsafe { std::mem::zeroed() };
+    operation.wFunc = FO_DELETE;
+    operation.pFrom = from.as_ptr();
+    operation.fFlags = (FOF_ALLOWUNDO | FOF_NOCONFIRMATION) as u16;
+    // SAFETY: 路径与结构都有效。
+    unsafe { SHFileOperationW(&mut operation) == 0 }
+}
+
+/// 永久删除文件或目录。
+pub fn delete_permanently(path: &Path) -> std::io::Result<()> {
+    if path.is_dir() {
+        std::fs::remove_dir_all(path)
+    } else {
+        std::fs::remove_file(path)
+    }
+}
+
+/// 清空回收站。
+pub fn empty_recycle_bin(hwnd: HWND) -> bool {
+    // SAFETY: hwnd 可为桌面窗口；所有确认都由调用方处理。
+    unsafe {
+        SHEmptyRecycleBinW(
+            hwnd,
+            ptr::null(),
+            SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND,
+        ) >= 0
+    }
+}
+
 /// 把拖入桌面的文件复制进桌面目录；同名时追加序号。
 pub fn drop_files(paths: &[PathBuf]) -> std::io::Result<Vec<PathBuf>> {
     let Some(dir) = desktop_dir() else {
@@ -801,6 +853,29 @@ mod tests {
             renamed_path(Path::new("C:\\Desktop\\note.txt"), "note.md"),
             Some(PathBuf::from("C:\\Desktop\\note.md"))
         );
+    }
+
+    #[test]
+    fn recycle_info_reads_the_original_path() {
+        let path = "C:\\Users\\me\\Desktop\\a.txt";
+        let units: Vec<u16> = path.encode_utf16().chain([0]).collect();
+        let mut info = Vec::new();
+        info.extend_from_slice(&2u64.to_le_bytes());
+        info.extend_from_slice(&0u64.to_le_bytes());
+        info.extend_from_slice(&0u64.to_le_bytes());
+        info.extend_from_slice(&(units.len() as u32).to_le_bytes());
+        for unit in units {
+            info.extend_from_slice(&unit.to_le_bytes());
+        }
+        assert_eq!(recycle_original_path(&info), Some(PathBuf::from(path)));
+    }
+
+    #[test]
+    fn office_templates_are_zip_packages() {
+        for kind in [NewDoc::Word, NewDoc::Excel, NewDoc::PowerPoint] {
+            assert!(kind.template().starts_with(b"PK"));
+        }
+        assert!(NewDoc::Text.template().is_empty());
     }
 
     #[test]
