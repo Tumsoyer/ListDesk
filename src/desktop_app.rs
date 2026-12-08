@@ -1234,13 +1234,15 @@ impl App for DesktopApp {
             }
             let cut = self.cut_paths.iter().any(|path| path == &item.path);
             if let Some((width, height, rgba)) = &item.icon {
+                // 图标按物理像素取图，绘制时缩放到逻辑尺寸，才不会挤到文字上。
                 let icon_x = tile.x + 2.0;
-                let icon_y = tile.y + (tile.height - *height as f32) / 2.0;
+                let icon_y = tile.y + (tile.height - icon_px) / 2.0;
+                let rect = Rect::new(icon_x, icon_y, icon_px, icon_px);
                 if cut {
                     let dimmed = dim_rgba(rgba);
-                    frame.pixels((icon_x, icon_y), *width, *height, &dimmed, clip);
+                    frame.pixels_scaled(rect, *width, *height, &dimmed, clip);
                 } else {
-                    frame.pixels((icon_x, icon_y), *width, *height, rgba, clip);
+                    frame.pixels_scaled(rect, *width, *height, rgba, clip);
                 }
             }
             let text_x = tile.x + icon_px + 6.0;
