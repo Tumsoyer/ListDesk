@@ -128,7 +128,7 @@ fn show_item_menu(
         return Action::None;
     };
     mark_no_check(menu);
-    let font = menu_font();
+    let font = begin_menu();
     let recycle_bin = path.to_string_lossy() == "::{645FF040-5081-101B-9F08-00AA002F954E}";
     append_item(menu, CMD_OPEN, "打开");
     append_item(menu, CMD_ITEM_LOCATION, "打开文件所在位置");
@@ -203,7 +203,7 @@ fn show_background_menu(
         return Action::None;
     };
     mark_no_check(menu);
-    let font = menu_font();
+    let font = begin_menu();
     if can_undo {
         append_item(menu, CMD_UNDO_DELETE, "撤销删除");
     }
@@ -327,7 +327,7 @@ fn append_sort_menu(menu: HMENU, sort: SortKey, descending: bool) {
 }
 
 /// 菜单去掉勾选栏后，用等宽的文本前缀表达勾选状态。
-fn checked_label(checked: bool, text: &str) -> String {
+pub fn checked_label(checked: bool, text: &str) -> String {
     if checked {
         format!("✓ {text}")
     } else {
@@ -335,16 +335,14 @@ fn checked_label(checked: bool, text: &str) -> String {
     }
 }
 
-/// 菜单字号在系统菜单字体上放大 4/3，整块菜单面积随之增大约 1/3。
-const MENU_SCALE: f32 = 4.0 / 3.0;
-/// 文字到菜单左边缘的留白；比原生勾选栏窄得多，约为其三分之一。
+/// 菜单沿用系统菜单字体，只把每一行调高一点。
 const MENU_LEFT_PAD: f32 = 9.0;
 /// 普通项的右侧留白。
 const MENU_RIGHT_PAD: f32 = 8.0;
 /// 子菜单项右侧额外给箭头留出的宽度。
 const MENU_ARROW_PAD: f32 = 20.0;
-/// 行高相对文字高度的比例，放大字号后再加高约 1/3。
-const MENU_ROW_SCALE: f32 = 1.5;
+/// 行高在原生菜单基础上额外增加的高度。
+const MENU_ROW_EXTRA: f32 = 10.0;
 
 /// 一个自绘菜单项。原生菜单只携带一个整数，这里按下标保存文案。
 struct OwnerItem {
@@ -356,7 +354,7 @@ struct OwnerItem {
 
 thread_local! {
     static OWNER_ITEMS: RefCell<Vec<OwnerItem>> = const { RefCell::new(Vec::new()) };
-    /// 当前弹出菜单使用的放大字体；菜单结束后清零。
+    /// 当前弹出菜单使用的系统字体；菜单结束后清零。
     static OWNER_FONT: Cell<isize> = const { Cell::new(0) };
 }
 
@@ -433,8 +431,9 @@ fn mark_no_check(menu: HMENU) {
     }
 }
 
-/// 按系统菜单字体放大后创建本项目的菜单字体；失败时返回 None，菜单退回默认字号。
-fn menu_font() -> Option<HFONT> {
+/// 开始构建一弹出菜单：清空上一条菜单的文案，并准备系统菜单字体。
+/// 桌面菜单与托盘菜单共用这套自绘逻辑。
+pub fn begin_menu() -> Option<HFONT> {
     OWNER_ITEMS.with(|items| items.borrow_mut().clear());
     let mut metrics = NONCLIENTMETRICSW::default();
     metrics.cbSize = std::mem::size_of::<NONCLIENTMETRICSW>() as u32;
@@ -449,17 +448,18 @@ fn menu_font() -> Option<HFONT> {
     }
     .is_ok();
     if !ok {
+        OWNER_FONT.with(|state| state.set(0));
         return None;
     }
     let mut font = metrics.lfMenuFont;
     if font.lfHeight == 0 {
         font.lfHeight = -12;
     }
-    font.lfHeight = ((font.lfHeight as f32) * MENU_SCALE).round() as i32;
     font.lfWidth = 0;
     // SAFETY: font 是系统填充的 LOGFONTW，只读。
     let handle = unsafe { CreateFontIndirectW(&font) };
     if handle.is_invalid() {
+        OWNER_FONT.with(|state| state.set(0));
         None
     } else {
         OWNER_FONT.with(|state| state.set(handle.0 as isize));
@@ -467,8 +467,20 @@ fn menu_font() -> Option<HFONT> {
     }
 }
 
+/// 菜单结束：释放字体并清空文案。
+pub fn finish_menu(font: Option<HFONT>) {
+    OWNER_FONT.with(|state| state.set(0));
+    OWNER_ITEMS.with(|items| items.borrow_mut().clear());
+    // SAFETY: 字体由 begin_menu 创建，使用完毕后释放。
+    if let Some(font) = font {
+        unsafe {
+            let _ = DeleteObject(HGDIOBJ(font.0));
+        }
+    }
+}
+
 /// 自绘菜单项，不再使用原生勾选栏，文字直接贴近左边缘。
-fn append_item(menu: HMENU, command: usize, text: &str) {
+pub fn append_item(menu: HMENU, command: usize, text: &str) {
     let data = push_item(text, false, 0);
     // SAFETY: menu 有效；data 是自绘项的数据，文案与字体由本模块绘制。
     unsafe {
@@ -476,7 +488,7 @@ fn append_item(menu: HMENU, command: usize, text: &str) {
     }
 }
 
-fn append_separator(menu: HMENU) {
+pub fn append_separator(menu: HMENU) {
     // SAFETY: menu 有效；分隔线不需要文案。
     unsafe {
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
@@ -496,7 +508,7 @@ fn append_popup(menu: HMENU, sub: HMENU, text: &str) {
     }
 }
 
-/// 按文字宽度估算菜单项尺寸：宽度随字号放大，行高比原生菜单增加约 1/3。
+/// 按文字宽度估算菜单项尺寸：字号与系统菜单一致，仅行高略高一点。
 fn measure_item(item: &mut MEASUREITEMSTRUCT) {
     let Some((text, submenu)) = item_at(item.itemData) else {
         return;
@@ -534,7 +546,7 @@ fn measure_item(item: &mut MEASUREITEMSTRUCT) {
     }
     let right = if submenu { MENU_ARROW_PAD } else { MENU_RIGHT_PAD };
     item.itemWidth = (text_width + pad(MENU_LEFT_PAD) + pad(right)).max(0) as u32;
-    item.itemHeight = (text_height as f32 * MENU_ROW_SCALE).round() as u32;
+    item.itemHeight = (text_height + pad(MENU_ROW_EXTRA)).max(1) as u32;
 }
 
 /// 绘制一个菜单项：选中时用高亮底色，子菜单在右侧画箭头。
@@ -623,13 +635,9 @@ fn track_menu(menu: HMENU, owner: HWND, position: Option<(f32, f32)>, font: Opti
     // SAFETY: menu 由本函数创建，使用完毕销毁；字体在菜单关闭后释放。
     unsafe {
         let _ = DestroyMenu(menu);
-        if let Some(font) = font {
-            let _ = DeleteObject(HGDIOBJ(font.0));
-        }
         let _ = PostMessageW(Some(owner), WM_NULL, WPARAM(0), LPARAM(0));
     }
-    OWNER_FONT.with(|state| state.set(0));
-    OWNER_ITEMS.with(|items| items.borrow_mut().clear());
+    finish_menu(font);
     command
 }
 

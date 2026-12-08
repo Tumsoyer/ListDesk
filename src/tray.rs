@@ -17,13 +17,15 @@ use windows_sys::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetCursorPos, GetMessageW, HWND_MESSAGE, IDI_APPLICATION, LoadIconW,
-    MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
-    SetForegroundWindow, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
-    TranslateMessage, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONUP, WM_NULL,
-    WM_RBUTTONUP, WNDCLASSW,
+    CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+    DispatchMessageW, GetCursorPos, GetMessageW, HWND_MESSAGE, IDI_APPLICATION, LoadIconW, MSG,
+    PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow, TPM_NONOTIFY,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE,
+    WM_CONTEXTMENU, WM_DESTROY, WM_DRAWITEM, WM_LBUTTONUP, WM_MEASUREITEM, WM_NULL, WM_RBUTTONUP,
+    WNDCLASSW,
 };
+
+use crate::ctxmenu;
 
 /// 排查托盘时可用 CPUIDESKTOP_TRAY_LOG=1 打开临时日志。
 fn log(message: &str) {
@@ -176,6 +178,12 @@ unsafe extern "system" fn tray_wndproc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // 托盘菜单也是自绘的，测量与绘制消息交给 ctxmenu 处理。
+    if umsg == WM_MEASUREITEM || umsg == WM_DRAWITEM {
+        if let Some(result) = ctxmenu::handle_owner_draw(umsg, wparam, lparam) {
+            return result;
+        }
+    }
     match umsg {
         TRAY_CALLBACK => {
             let event = (lparam as u32) & 0xffff;
@@ -211,34 +219,28 @@ fn show_menu(hwnd: HWND) {
     if menu.is_null() {
         return;
     }
-    let repair = wide("修复桌面层级");
-    let quit = wide("退出");
-    let write = wide("允许修改桌面项");
-    let hidden = wide("显示隐藏文件");
     let writable = WRITE
         .get()
         .is_some_and(|flag| flag.load(Ordering::Acquire));
     let showing_hidden = HIDDEN
         .get()
         .is_some_and(|flag| flag.load(Ordering::Acquire));
-    // SAFETY: 菜单句柄有效，文案以 NUL 结尾。
-    unsafe {
-        let flags = if writable {
-            MF_STRING | MF_CHECKED
-        } else {
-            MF_STRING
-        };
-        AppendMenuW(menu, flags, CMD_WRITE, write.as_ptr());
-        let flags = if showing_hidden {
-            MF_STRING | MF_CHECKED
-        } else {
-            MF_STRING
-        };
-        AppendMenuW(menu, flags, CMD_HIDDEN, hidden.as_ptr());
-        AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
-        AppendMenuW(menu, MF_STRING, CMD_REPAIR, repair.as_ptr());
-        AppendMenuW(menu, MF_STRING, CMD_QUIT, quit.as_ptr());
-    }
+    // 用与桌面右键相同的自绘项，勾选状态由前缀表达；行高比原生菜单略高。
+    let font = ctxmenu::begin_menu();
+    let owner_menu = windows::Win32::UI::WindowsAndMessaging::HMENU(menu);
+    ctxmenu::append_item(
+        owner_menu,
+        CMD_WRITE,
+        &ctxmenu::checked_label(writable, "允许修改桌面项"),
+    );
+    ctxmenu::append_item(
+        owner_menu,
+        CMD_HIDDEN,
+        &ctxmenu::checked_label(showing_hidden, "显示隐藏文件"),
+    );
+    ctxmenu::append_separator(owner_menu);
+    ctxmenu::append_item(owner_menu, CMD_REPAIR, "修复桌面层级");
+    ctxmenu::append_item(owner_menu, CMD_QUIT, "退出");
     let mut point = POINT::default();
     // SAFETY: point 是本栈变量。
     unsafe {
@@ -262,6 +264,7 @@ fn show_menu(hwnd: HWND) {
         DestroyMenu(menu);
         PostMessageW(hwnd, WM_NULL, 0, 0);
     }
+    ctxmenu::finish_menu(font);
     match command as usize {
         CMD_WRITE => {
             if let Some(write) = WRITE.get() {

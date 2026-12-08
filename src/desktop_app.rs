@@ -1274,15 +1274,29 @@ impl App for DesktopApp {
                 Color::hex(0xffffff)
             };
             let ink = if cut { ink.alpha(0.4) } else { ink };
-            // 浅色壁纸上也要看得清：四周加一圈深色描边，再画主文字。
+            // 浅色壁纸上也要看得清：极淡的一圈描边加右下方投影，接近系统桌面的柔和效果。
             let shadow = if cut {
-                Color::hex(0x000000).alpha(0.3)
+                Color::hex(0x000000).alpha(0.10)
             } else {
-                Color::hex(0x000000).alpha(0.85)
+                Color::hex(0x000000).alpha(0.16)
             };
-            for (dx, dy) in [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0), (1.0, 1.0)] {
+            for (dx, dy) in [
+                (-1.0, 0.0),
+                (1.0, 0.0),
+                (0.0, -1.0),
+                (0.0, 1.0),
+                (-1.0, -1.0),
+                (1.0, -1.0),
+                (-1.0, 1.0),
+            ] {
                 frame.text(font, (text_x + dx, baseline + dy), &item.name, shadow, clip);
             }
+            let drop = if cut {
+                Color::hex(0x000000).alpha(0.25)
+            } else {
+                Color::hex(0x000000).alpha(0.50)
+            };
+            frame.text(font, (text_x + 1.0, baseline + 1.0), &item.name, drop, clip);
             frame.text(font, (text_x, baseline), &item.name, ink, clip);
             if self
                 .renaming
