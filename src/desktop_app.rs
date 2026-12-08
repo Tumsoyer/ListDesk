@@ -5,13 +5,14 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
-use cpui::{App, AppControl, Color, Font, Frame, Key, Rect, Sizing, Ui, Waker, Window};
+use cpui::{App, AppControl, Bitmap, Color, Font, Frame, Key, Rect, Sizing, Ui, Waker, Window};
 
 use crate::cover;
 use crate::folderwatch;
 use crate::layout::{self, Move};
 use crate::settings::Settings;
 use crate::shell_items::{self, ShellItem};
+use crate::wallpaper;
 
 const DOUBLE_CLICK: std::time::Duration = std::time::Duration::from_millis(500);
 const RENAME_TAG: u32 = 1;
@@ -31,6 +32,8 @@ pub struct DesktopApp {
     last_click: Option<(usize, Instant)>,
     settings: Settings,
     watch: Option<folderwatch::Watch>,
+    wallpaper: Option<Bitmap>,
+    wallpaper_watch: Option<wallpaper::Watch>,
     waker: Option<Waker>,
     notified: bool,
     want_focus: bool,
@@ -53,6 +56,8 @@ impl DesktopApp {
             last_click: None,
             settings,
             watch: None,
+            wallpaper: None,
+            wallpaper_watch: None,
             waker: None,
             notified: false,
             want_focus: false,
@@ -219,7 +224,13 @@ impl App for DesktopApp {
             ui.focus_window();
             self.want_focus = false;
         }
-        ui.custom_area(RENAME_TAG, Sizing::FILL, Sizing::FILL);
+        ui.stack().fill().bg(Color::hex(0x000000)).children(|ui| {
+            if let Some(wallpaper) = &self.wallpaper {
+                ui.image(wallpaper)
+                    .size(self.window_size.0, self.window_size.1);
+            }
+            ui.custom_area(RENAME_TAG, Sizing::FILL, Sizing::FILL);
+        });
     }
 
     fn paint(&mut self, tag: u32, frame: &mut Frame<'_>, rect: Rect) {
@@ -272,16 +283,25 @@ impl App for DesktopApp {
             let stop = Arc::clone(&self.stop);
             std::thread::spawn(move || cover::attach_and_watch(stop));
             self.refresh();
-            if let Some(waker) = &self.waker
-                && let Some(dir) = shell_items::desktop_dir()
-            {
-                self.watch = folderwatch::start(&dir, waker.clone(), Arc::clone(&self.stop));
+            if let Some(waker) = &self.waker {
+                if let Some(dir) = shell_items::desktop_dir() {
+                    self.watch = folderwatch::start(&dir, waker.clone(), Arc::clone(&self.stop));
+                }
+                self.wallpaper = wallpaper::load();
+                self.wallpaper_watch = wallpaper::watch(waker.clone(), Arc::clone(&self.stop));
             }
         } else if self.started {
             self.process_drops();
             self.process_input();
             if self.watch.as_ref().is_some_and(folderwatch::Watch::take_changed) {
                 self.refresh();
+            }
+            if self
+                .wallpaper_watch
+                .as_ref()
+                .is_some_and(wallpaper::Watch::take_changed)
+            {
+                self.wallpaper = wallpaper::load();
             }
         }
         if self.settings.takeover && !just_opened && app.windows().is_empty() {

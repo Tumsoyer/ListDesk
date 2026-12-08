@@ -10,7 +10,7 @@ name = "cpui-desktop"
 path = "src/main.rs"
 
 [dependencies]
-cpui = "0.1.4"
+cpui = { version = "0.1.4", features = ["jpeg"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [

@@ -77,7 +77,7 @@ pub fn options() -> cpui::Options {
         .position(0, 0)
         .resizable(false)
         .decorations(false)
-        .transparent(true)
+        .transparent(false)
         .focused(false)
         .skip_taskbar(true)
         .click_through(false)
