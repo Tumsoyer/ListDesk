@@ -141,6 +141,7 @@ pub struct DesktopApp {
     quit: Arc<AtomicBool>,
     repair: Arc<AtomicBool>,
     write_flag: Arc<AtomicBool>,
+    show_hidden_flag: Arc<AtomicBool>,
     tray_started: bool,
     waker: Option<Waker>,
     notified: bool,
@@ -194,6 +195,7 @@ impl DesktopApp {
             quit: Arc::new(AtomicBool::new(false)),
             repair: Arc::new(AtomicBool::new(false)),
             write_flag: Arc::new(AtomicBool::new(settings.write)),
+            show_hidden_flag: Arc::new(AtomicBool::new(settings.show_hidden)),
             tray_started: false,
             waker: None,
             notified: false,
@@ -229,7 +231,7 @@ impl DesktopApp {
         let icon_px = (self.settings.icon_size.icon_px() as f32 * scale)
             .round()
             .max(1.0) as u32;
-        self.items = shell_items::load(icon_px);
+        self.items = shell_items::load(icon_px, self.settings.show_hidden);
         shell_items::sort_items(
             &mut self.items,
             self.settings.sort,
@@ -1084,6 +1086,13 @@ impl App for DesktopApp {
                 self.cut_paths.clear();
             }
         }
+        let show_hidden = self
+            .show_hidden_flag
+            .load(std::sync::atomic::Ordering::Acquire);
+        if show_hidden != self.settings.show_hidden {
+            self.settings.show_hidden = show_hidden;
+            self.refresh();
+        }
         let size = ui.window_size();
         if size != self.window_size {
             self.window_size = size;
@@ -1398,6 +1407,7 @@ impl App for DesktopApp {
                 Arc::clone(&self.quit),
                 Arc::clone(&self.repair),
                 Arc::clone(&self.write_flag),
+                Arc::clone(&self.show_hidden_flag),
             );
             self.tray_started = true;
         }

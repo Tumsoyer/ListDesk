@@ -45,12 +45,14 @@ const TRAY_CALLBACK: u32 = WM_APP + 1;
 const CMD_REPAIR: usize = 1;
 const CMD_QUIT: usize = 2;
 const CMD_WRITE: usize = 3;
+const CMD_HIDDEN: usize = 4;
 const TRAY_ID: u32 = 1;
 
 static WAKER: OnceLock<Waker> = OnceLock::new();
 static QUIT: OnceLock<Arc<AtomicBool>> = OnceLock::new();
 static REPAIR: OnceLock<Arc<AtomicBool>> = OnceLock::new();
 static WRITE: OnceLock<Arc<AtomicBool>> = OnceLock::new();
+static HIDDEN: OnceLock<Arc<AtomicBool>> = OnceLock::new();
 static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
 
 /// 启动托盘线程。只允许启动一次；重复调用直接返回。
@@ -59,6 +61,7 @@ pub fn start(
     quit: Arc<AtomicBool>,
     repair: Arc<AtomicBool>,
     write: Arc<AtomicBool>,
+    hidden: Arc<AtomicBool>,
 ) {
     if WAKER.set(waker).is_err() {
         return;
@@ -66,6 +69,7 @@ pub fn start(
     let _ = QUIT.set(quit);
     let _ = REPAIR.set(repair);
     let _ = WRITE.set(write);
+    let _ = HIDDEN.set(hidden);
     thread::spawn(run);
 }
 
@@ -210,7 +214,11 @@ fn show_menu(hwnd: HWND) {
     let repair = wide("修复桌面层级");
     let quit = wide("退出");
     let write = wide("允许修改桌面项");
+    let hidden = wide("显示隐藏文件");
     let writable = WRITE
+        .get()
+        .is_some_and(|flag| flag.load(Ordering::Acquire));
+    let showing_hidden = HIDDEN
         .get()
         .is_some_and(|flag| flag.load(Ordering::Acquire));
     // SAFETY: 菜单句柄有效，文案以 NUL 结尾。
@@ -221,6 +229,12 @@ fn show_menu(hwnd: HWND) {
             MF_STRING
         };
         AppendMenuW(menu, flags, CMD_WRITE, write.as_ptr());
+        let flags = if showing_hidden {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING
+        };
+        AppendMenuW(menu, flags, CMD_HIDDEN, hidden.as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
         AppendMenuW(menu, MF_STRING, CMD_REPAIR, repair.as_ptr());
         AppendMenuW(menu, MF_STRING, CMD_QUIT, quit.as_ptr());
@@ -252,6 +266,12 @@ fn show_menu(hwnd: HWND) {
         CMD_WRITE => {
             if let Some(write) = WRITE.get() {
                 write.fetch_xor(true, Ordering::AcqRel);
+            }
+            wake();
+        }
+        CMD_HIDDEN => {
+            if let Some(hidden) = HIDDEN.get() {
+                hidden.fetch_xor(true, Ordering::AcqRel);
             }
             wake();
         }

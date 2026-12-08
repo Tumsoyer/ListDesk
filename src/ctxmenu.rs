@@ -6,15 +6,28 @@
 
 #![allow(unsafe_code)]
 
+use std::cell::{Cell, RefCell};
 use std::path::Path;
 
 use windows::core::{w, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::UI::Shell::{ShellExecuteW,};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    CreateFontIndirectW, DeleteObject, DrawTextW, FillRect, GetDC, GetSysColor, GetSysColorBrush,
+    GetTextMetricsW, ReleaseDC, SelectObject, SetBkMode, SetTextColor, COLOR_GRAYTEXT,
+    COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_MENU, COLOR_MENUTEXT, DT_CALCRECT, DT_LEFT,
+    DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HGDIOBJ, HFONT, TEXTMETRICW, TRANSPARENT,
+};
+use windows::Win32::UI::Controls::{
+    DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_DISABLED, ODS_SELECTED, ODT_MENU,
+};
+use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, IDYES, MB_ICONQUESTION, MB_YESNO,
-    MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MessageBoxW, PostMessageW, SW_SHOWNORMAL,
-    SetForegroundWindow, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_NULL,
+    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, HMENU, IDYES, MB_ICONQUESTION,
+    MB_YESNO, MENUINFO, MF_OWNERDRAW, MF_POPUP, MF_SEPARATOR, MIM_STYLE, MNS_NOCHECK,
+    MessageBoxW, NONCLIENTMETRICSW, PostMessageW, SPI_GETNONCLIENTMETRICS, SW_SHOWNORMAL,
+    SetForegroundWindow, SetMenuInfo, SystemParametersInfoW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_DRAWITEM, WM_MEASUREITEM,
+    WM_NULL,
 };
 
 use crate::clipboard;
@@ -114,33 +127,32 @@ fn show_item_menu(
     let Some(menu) = menu else {
         return Action::None;
     };
+    mark_no_check(menu);
+    let font = menu_font();
     let recycle_bin = path.to_string_lossy() == "::{645FF040-5081-101B-9F08-00AA002F954E}";
-    // SAFETY: 菜单句柄有效，文案是静态 UTF-16。
-    unsafe {
-        let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN, w!("打开"));
-        let _ = AppendMenuW(menu, MF_STRING, CMD_ITEM_LOCATION, w!("打开文件所在位置"));
-        // 多选时不提供只作用于单项的管理员运行与重命名。
-        if !multi {
-            let _ = AppendMenuW(menu, MF_STRING, CMD_ITEM_RUNAS, w!("以管理员身份运行"));
-        }
-        let _ = AppendMenuW(menu, MF_STRING, CMD_ITEM_COPY_PATH, w!("复制路径"));
-        if writable {
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            let _ = AppendMenuW(menu, MF_STRING, CMD_ITEM_CUT, w!("剪切"));
-            let _ = AppendMenuW(menu, MF_STRING, CMD_ITEM_COPY, w!("复制"));
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            if !multi {
-                let _ = AppendMenuW(menu, MF_STRING, CMD_ITEM_RENAME, w!("重命名"));
-            }
-            let _ = AppendMenuW(menu, MF_STRING, CMD_ITEM_DELETE, w!("删除"));
-        }
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(menu, MF_STRING, CMD_ITEM_PROPERTIES, w!("属性"));
-        if recycle_bin {
-            let _ = AppendMenuW(menu, MF_STRING, CMD_EMPTY_RECYCLE_BIN, w!("清空回收站"));
-        }
+    append_item(menu, CMD_OPEN, "打开");
+    append_item(menu, CMD_ITEM_LOCATION, "打开文件所在位置");
+    // 多选时不提供只作用于单项的管理员运行与重命名。
+    if !multi {
+        append_item(menu, CMD_ITEM_RUNAS, "以管理员身份运行");
     }
-    let command = track_menu(menu, owner, position);
+    append_item(menu, CMD_ITEM_COPY_PATH, "复制路径");
+    if writable {
+        append_separator(menu);
+        append_item(menu, CMD_ITEM_CUT, "剪切");
+        append_item(menu, CMD_ITEM_COPY, "复制");
+        append_separator(menu);
+        if !multi {
+            append_item(menu, CMD_ITEM_RENAME, "重命名");
+        }
+        append_item(menu, CMD_ITEM_DELETE, "删除");
+    }
+    append_separator(menu);
+    append_item(menu, CMD_ITEM_PROPERTIES, "属性");
+    if recycle_bin {
+        append_item(menu, CMD_EMPTY_RECYCLE_BIN, "清空回收站");
+    }
+    let command = track_menu(menu, owner, position, font);
     match command {
         CMD_OPEN => Action::Open,
         CMD_ITEM_LOCATION => {
@@ -190,32 +202,31 @@ fn show_background_menu(
     let Some(menu) = menu else {
         return Action::None;
     };
-    // SAFETY: 菜单句柄有效，文案是静态 UTF-16。
-    unsafe {
-        if can_undo {
-            let _ = AppendMenuW(menu, MF_STRING, CMD_UNDO_DELETE, w!("撤销删除"));
-        }
-        if can_redo {
-            let _ = AppendMenuW(menu, MF_STRING, CMD_REDO_DELETE, w!("重做删除"));
-        }
-        if can_undo || can_redo {
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        }
-        if writable {
-            let _ = AppendMenuW(menu, MF_STRING, CMD_NEW_FOLDER, w!("新建文件夹"));
-            append_new_document_menu(menu);
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        }
-        let _ = AppendMenuW(menu, MF_STRING, CMD_DISPLAY_SETTINGS, w!("显示设置"));
-        let _ = AppendMenuW(menu, MF_STRING, CMD_PERSONALIZE, w!("个性化"));
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(menu, MF_STRING, CMD_REFRESH, w!("刷新"));
-        append_sort_menu(menu, sort, descending);
-        append_size_menu(menu, icon_size);
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT, w!("退出"));
+    mark_no_check(menu);
+    let font = menu_font();
+    if can_undo {
+        append_item(menu, CMD_UNDO_DELETE, "撤销删除");
     }
-    match track_menu(menu, owner, position) {
+    if can_redo {
+        append_item(menu, CMD_REDO_DELETE, "重做删除");
+    }
+    if can_undo || can_redo {
+        append_separator(menu);
+    }
+    if writable {
+        append_item(menu, CMD_NEW_FOLDER, "新建文件夹");
+        append_new_document_menu(menu);
+        append_separator(menu);
+    }
+    append_item(menu, CMD_DISPLAY_SETTINGS, "显示设置");
+    append_item(menu, CMD_PERSONALIZE, "个性化");
+    append_separator(menu);
+    append_item(menu, CMD_REFRESH, "刷新");
+    append_sort_menu(menu, sort, descending);
+    append_size_menu(menu, icon_size);
+    append_separator(menu);
+    append_item(menu, CMD_QUIT, "退出");
+    match track_menu(menu, owner, position, font) {
         CMD_UNDO_DELETE => Action::UndoDelete,
         CMD_REDO_DELETE => Action::RedoDelete,
         CMD_NEW_FOLDER => Action::NewFolder,
@@ -257,103 +268,330 @@ fn show_background_menu(
 }
 
 /// 追加「新建」子菜单：文本文档与 Word / Excel / PowerPoint 空白文档。
-fn append_new_document_menu(menu: windows::Win32::UI::WindowsAndMessaging::HMENU) {
+fn append_new_document_menu(menu: HMENU) {
     // SAFETY: 子菜单句柄有效；父菜单销毁时会一并销毁子菜单。
     let Some(sub) = (unsafe { CreatePopupMenu() }).ok() else {
         return;
     };
-    // SAFETY: 子菜单句柄有效，文案是静态 UTF-16。
-    unsafe {
-        let _ = AppendMenuW(sub, MF_STRING, CMD_NEW_TEXT, w!("文本文档"));
-        let _ = AppendMenuW(sub, MF_STRING, CMD_NEW_WORD, w!("Word 文档"));
-        let _ = AppendMenuW(sub, MF_STRING, CMD_NEW_EXCEL, w!("Excel 工作表"));
-        let _ = AppendMenuW(sub, MF_STRING, CMD_NEW_POWERPOINT, w!("PowerPoint 演示文稿"));
-        let _ = AppendMenuW(menu, MF_POPUP | MF_STRING, sub.0 as usize, w!("新建"));
-    }
+    mark_no_check(sub);
+    append_item(sub, CMD_NEW_TEXT, "文本文档");
+    append_item(sub, CMD_NEW_WORD, "Word 文档");
+    append_item(sub, CMD_NEW_EXCEL, "Excel 工作表");
+    append_item(sub, CMD_NEW_POWERPOINT, "PowerPoint 演示文稿");
+    append_popup(menu, sub, "新建");
 }
 
 /// 追加「图标大小」子菜单，当前档位打勾。
-fn append_size_menu(menu: windows::Win32::UI::WindowsAndMessaging::HMENU, current: IconSize) {
+fn append_size_menu(menu: HMENU, current: IconSize) {
     // SAFETY: 子菜单句柄有效；父菜单销毁时会一并销毁子菜单。
     let Some(sub) = (unsafe { CreatePopupMenu() }).ok() else {
         return;
     };
+    mark_no_check(sub);
     for (command, size, text) in [
-        (CMD_SIZE_SMALL, IconSize::Small, w!("小（16px）")),
-        (CMD_SIZE_MEDIUM, IconSize::Medium, w!("中（24px）")),
-        (CMD_SIZE_LARGE, IconSize::Large, w!("大（32px）")),
+        (CMD_SIZE_SMALL, IconSize::Small, "小（16px）"),
+        (CMD_SIZE_MEDIUM, IconSize::Medium, "中（24px）"),
+        (CMD_SIZE_LARGE, IconSize::Large, "大（32px）"),
     ] {
-        let flags = if size == current {
-            MF_STRING | MF_CHECKED
-        } else {
-            MF_STRING
-        };
-        // SAFETY: 子菜单句柄有效，文案是静态 UTF-16。
-        unsafe {
-            let _ = AppendMenuW(sub, flags, command, text);
-        }
+        let label = checked_label(size == current, text);
+        append_item(sub, command, &label);
     }
-    // SAFETY: menu 与 sub 都有效；sub 交给父菜单管理生命周期。
-    unsafe {
-        let _ = AppendMenuW(menu, MF_POPUP | MF_STRING, sub.0 as usize, w!("图标大小"));
-    }
+    append_popup(menu, sub, "图标大小");
 }
 
 /// 追加「排序方式」子菜单：依据与升降序，当前项打勾。
-fn append_sort_menu(
-    menu: windows::Win32::UI::WindowsAndMessaging::HMENU,
-    sort: SortKey,
-    descending: bool,
-) {
+fn append_sort_menu(menu: HMENU, sort: SortKey, descending: bool) {
     // SAFETY: 子菜单句柄有效；父菜单销毁时会一并销毁子菜单。
     let Some(sub) = (unsafe { CreatePopupMenu() }).ok() else {
         return;
     };
+    mark_no_check(sub);
     for (command, key, text) in [
-        (CMD_SORT_NAME, SortKey::Name, w!("名称")),
-        (CMD_SORT_SIZE, SortKey::Size, w!("大小")),
-        (CMD_SORT_KIND, SortKey::Kind, w!("类型")),
-        (CMD_SORT_MODIFIED, SortKey::Modified, w!("修改日期")),
+        (CMD_SORT_NAME, SortKey::Name, "名称"),
+        (CMD_SORT_SIZE, SortKey::Size, "大小"),
+        (CMD_SORT_KIND, SortKey::Kind, "类型"),
+        (CMD_SORT_MODIFIED, SortKey::Modified, "修改日期"),
     ] {
-        let flags = if key == sort {
-            MF_STRING | MF_CHECKED
-        } else {
-            MF_STRING
-        };
-        // SAFETY: 子菜单句柄有效，文案是静态 UTF-16。
-        unsafe {
-            let _ = AppendMenuW(sub, flags, command, text);
-        }
+        let label = checked_label(key == sort, text);
+        append_item(sub, command, &label);
     }
-    // SAFETY: 子菜单句柄有效。
-    unsafe {
-        let _ = AppendMenuW(sub, MF_SEPARATOR, 0, PCWSTR::null());
-    }
+    append_separator(sub);
     for (command, wanted, text) in [
-        (CMD_SORT_ASC, false, w!("升序")),
-        (CMD_SORT_DESC, true, w!("降序")),
+        (CMD_SORT_ASC, false, "升序"),
+        (CMD_SORT_DESC, true, "降序"),
     ] {
-        let flags = if wanted == descending {
-            MF_STRING | MF_CHECKED
-        } else {
-            MF_STRING
-        };
-        // SAFETY: 子菜单句柄有效，文案是静态 UTF-16。
-        unsafe {
-            let _ = AppendMenuW(sub, flags, command, text);
-        }
+        let label = checked_label(wanted == descending, text);
+        append_item(sub, command, &label);
     }
-    // SAFETY: menu 与 sub 都有效；sub 交给父菜单管理生命周期。
-    unsafe {
-        let _ = AppendMenuW(menu, MF_POPUP | MF_STRING, sub.0 as usize, w!("排序方式"));
+    append_popup(menu, sub, "排序方式");
+}
+
+/// 菜单去掉勾选栏后，用等宽的文本前缀表达勾选状态。
+fn checked_label(checked: bool, text: &str) -> String {
+    if checked {
+        format!("✓ {text}")
+    } else {
+        format!("   {text}")
     }
 }
 
-fn track_menu(
-    menu: windows::Win32::UI::WindowsAndMessaging::HMENU,
-    owner: HWND,
-    position: Option<(f32, f32)>,
-) -> usize {
+/// 菜单字号在系统菜单字体上放大 4/3，整块菜单面积随之增大约 1/3。
+const MENU_SCALE: f32 = 4.0 / 3.0;
+/// 文字到菜单左边缘的留白；比原生勾选栏窄得多，约为其三分之一。
+const MENU_LEFT_PAD: f32 = 9.0;
+/// 普通项的右侧留白。
+const MENU_RIGHT_PAD: f32 = 8.0;
+/// 子菜单项右侧额外给箭头留出的宽度。
+const MENU_ARROW_PAD: f32 = 20.0;
+/// 行高相对文字高度的比例，放大字号后再加高约 1/3。
+const MENU_ROW_SCALE: f32 = 1.5;
+
+/// 一个自绘菜单项。原生菜单只携带一个整数，这里按下标保存文案。
+struct OwnerItem {
+    text: String,
+    submenu: bool,
+    /// 子菜单句柄；子菜单项的数据可能以句柄形式回到绘制消息。
+    handle: isize,
+}
+
+thread_local! {
+    static OWNER_ITEMS: RefCell<Vec<OwnerItem>> = const { RefCell::new(Vec::new()) };
+    /// 当前弹出菜单使用的放大字体；菜单结束后清零。
+    static OWNER_FONT: Cell<isize> = const { Cell::new(0) };
+}
+
+/// 处理自绘菜单的测量与绘制消息；返回 Some(1) 表示已处理，原窗口过程不必再转发。
+pub fn handle_owner_draw(msg: u32, _wparam: usize, lparam: isize) -> Option<isize> {
+    if lparam == 0 {
+        return None;
+    }
+    match msg {
+        WM_MEASUREITEM => {
+            // SAFETY: WM_MEASUREITEM 的 lParam 按 Win32 约定指向 MEASUREITEMSTRUCT。
+            let item = unsafe { &mut *(lparam as *mut MEASUREITEMSTRUCT) };
+            if item.CtlType != ODT_MENU {
+                return None;
+            }
+            measure_item(item);
+            Some(1)
+        }
+        WM_DRAWITEM => {
+            // SAFETY: WM_DRAWITEM 的 lParam 按 Win32 约定指向 DRAWITEMSTRUCT。
+            let item = unsafe { &*(lparam as *const DRAWITEMSTRUCT) };
+            if item.CtlType != ODT_MENU {
+                return None;
+            }
+            draw_item(item);
+            Some(1)
+        }
+        _ => None,
+    }
+}
+
+/// 取菜单项文案；`data` 通常是下标 + 1，子菜单项也可能是子菜单句柄。
+fn item_at(data: usize) -> Option<(String, bool)> {
+    if data == 0 {
+        return None;
+    }
+    OWNER_ITEMS.with(|items| {
+        let items = items.borrow();
+        if data <= items.len() {
+            let item = &items[data - 1];
+            return Some((item.text.clone(), item.submenu));
+        }
+        items
+            .iter()
+            .find(|item| item.handle == data as isize)
+            .map(|item| (item.text.clone(), item.submenu))
+    })
+}
+
+/// 记录文案并返回其在菜单数据里的下标 + 1。
+fn push_item(text: &str, submenu: bool, handle: isize) -> usize {
+    OWNER_ITEMS.with(|items| {
+        let mut items = items.borrow_mut();
+        items.push(OwnerItem {
+            text: text.to_owned(),
+            submenu,
+            handle,
+        });
+        items.len()
+    })
+}
+
+/// 菜单不保留勾选栏，自绘项从左边直接开始，宽度也不会多出一列。
+fn mark_no_check(menu: HMENU) {
+    let info = MENUINFO {
+        cbSize: std::mem::size_of::<MENUINFO>() as u32,
+        fMask: MIM_STYLE,
+        dwStyle: MNS_NOCHECK,
+        ..Default::default()
+    };
+    // SAFETY: menu 有效，info 是有效栈变量。
+    unsafe {
+        let _ = SetMenuInfo(menu, &info);
+    }
+}
+
+/// 按系统菜单字体放大后创建本项目的菜单字体；失败时返回 None，菜单退回默认字号。
+fn menu_font() -> Option<HFONT> {
+    OWNER_ITEMS.with(|items| items.borrow_mut().clear());
+    let mut metrics = NONCLIENTMETRICSW::default();
+    metrics.cbSize = std::mem::size_of::<NONCLIENTMETRICSW>() as u32;
+    // SAFETY: metrics 已填好 cbSize，函数只写入该结构。
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETNONCLIENTMETRICS,
+            metrics.cbSize,
+            Some((&mut metrics as *mut NONCLIENTMETRICSW).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    }
+    .is_ok();
+    if !ok {
+        return None;
+    }
+    let mut font = metrics.lfMenuFont;
+    if font.lfHeight == 0 {
+        font.lfHeight = -12;
+    }
+    font.lfHeight = ((font.lfHeight as f32) * MENU_SCALE).round() as i32;
+    font.lfWidth = 0;
+    // SAFETY: font 是系统填充的 LOGFONTW，只读。
+    let handle = unsafe { CreateFontIndirectW(&font) };
+    if handle.is_invalid() {
+        None
+    } else {
+        OWNER_FONT.with(|state| state.set(handle.0 as isize));
+        Some(handle)
+    }
+}
+
+/// 自绘菜单项，不再使用原生勾选栏，文字直接贴近左边缘。
+fn append_item(menu: HMENU, command: usize, text: &str) {
+    let data = push_item(text, false, 0);
+    // SAFETY: menu 有效；data 是自绘项的数据，文案与字体由本模块绘制。
+    unsafe {
+        let _ = AppendMenuW(menu, MF_OWNERDRAW, command, PCWSTR(data as *const u16));
+    }
+}
+
+fn append_separator(menu: HMENU) {
+    // SAFETY: menu 有效；分隔线不需要文案。
+    unsafe {
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+    }
+}
+
+fn append_popup(menu: HMENU, sub: HMENU, text: &str) {
+    let data = push_item(text, true, sub.0 as isize);
+    // SAFETY: menu 与 sub 都有效；sub 交给父菜单管理生命周期。
+    unsafe {
+        let _ = AppendMenuW(
+            menu,
+            MF_POPUP | MF_OWNERDRAW,
+            sub.0 as usize,
+            PCWSTR(data as *const u16),
+        );
+    }
+}
+
+/// 按文字宽度估算菜单项尺寸：宽度随字号放大，行高比原生菜单增加约 1/3。
+fn measure_item(item: &mut MEASUREITEMSTRUCT) {
+    let Some((text, submenu)) = item_at(item.itemData) else {
+        return;
+    };
+    let scale = crate::cover::dpi_scale();
+    let pad = |value: f32| (value * scale).round() as i32;
+    let font = OWNER_FONT.with(Cell::get);
+    let mut units: Vec<u16> = text.encode_utf16().collect();
+    let mut text_width = pad(units.len() as f32 * 9.0);
+    let mut text_height = pad(16.0);
+    // SAFETY: 只读取屏幕 DC 与字体度量；句柄均在本调用内释放。
+    unsafe {
+        let hdc = GetDC(None);
+        if !hdc.0.is_null() {
+            let previous = if font != 0 {
+                SelectObject(hdc, HGDIOBJ(font as *mut core::ffi::c_void))
+            } else {
+                HGDIOBJ(std::ptr::null_mut())
+            };
+            let mut metrics = TEXTMETRICW::default();
+            if GetTextMetricsW(hdc, &mut metrics) != false {
+                text_height = metrics.tmHeight.max(1);
+            }
+            let mut rect = RECT::default();
+            let drawn = DrawTextW(hdc, &mut units, &mut rect, DT_CALCRECT | DT_SINGLELINE);
+            if drawn > 0 {
+                // DT_CALCRECT 的返回值是文字高度，宽度看矩形。
+                text_width = (rect.right - rect.left).max(1);
+            }
+            if font != 0 {
+                let _ = SelectObject(hdc, previous);
+            }
+            let _ = ReleaseDC(None, hdc);
+        }
+    }
+    let right = if submenu { MENU_ARROW_PAD } else { MENU_RIGHT_PAD };
+    item.itemWidth = (text_width + pad(MENU_LEFT_PAD) + pad(right)).max(0) as u32;
+    item.itemHeight = (text_height as f32 * MENU_ROW_SCALE).round() as u32;
+}
+
+/// 绘制一个菜单项：选中时用高亮底色，子菜单在右侧画箭头。
+fn draw_item(item: &DRAWITEMSTRUCT) {
+    let Some((text, submenu)) = item_at(item.itemData) else {
+        return;
+    };
+    let scale = crate::cover::dpi_scale();
+    let pad = |value: f32| (value * scale).round() as i32;
+    let selected = item.itemState.0 & ODS_SELECTED.0 != 0;
+    let disabled = item.itemState.0 & ODS_DISABLED.0 != 0;
+    let font = OWNER_FONT.with(Cell::get);
+    let hdc = item.hDC;
+    if hdc.0.is_null() {
+        return;
+    }
+    // SAFETY: 绘制消息给出的 DC 与矩形均有效，绘制范围由 rcItem 限定。
+    unsafe {
+        let background = GetSysColorBrush(if selected { COLOR_HIGHLIGHT } else { COLOR_MENU });
+        let _ = FillRect(hdc, &item.rcItem, background);
+        let color = if disabled {
+            COLOR_GRAYTEXT
+        } else if selected {
+            COLOR_HIGHLIGHTTEXT
+        } else {
+            COLOR_MENUTEXT
+        };
+        let _ = SetTextColor(hdc, COLORREF(GetSysColor(color)));
+        let _ = SetBkMode(hdc, TRANSPARENT);
+        let previous = if font != 0 {
+            SelectObject(hdc, HGDIOBJ(font as *mut core::ffi::c_void))
+        } else {
+            HGDIOBJ(std::ptr::null_mut())
+        };
+        let mut rect = item.rcItem;
+        rect.left += pad(MENU_LEFT_PAD);
+        rect.right -= pad(if submenu { MENU_ARROW_PAD } else { MENU_RIGHT_PAD });
+        let mut units: Vec<u16> = text.encode_utf16().collect();
+        let _ = DrawTextW(hdc, &mut units, &mut rect, DT_SINGLELINE | DT_VCENTER | DT_LEFT);
+        if submenu {
+            let mut arrow: Vec<u16> = "›".encode_utf16().collect();
+            let mut arrow_rect = item.rcItem;
+            arrow_rect.right -= pad(6.0);
+            let _ = DrawTextW(
+                hdc,
+                &mut arrow,
+                &mut arrow_rect,
+                DT_SINGLELINE | DT_VCENTER | DT_RIGHT,
+            );
+        }
+        if font != 0 {
+            let _ = SelectObject(hdc, previous);
+        }
+    }
+}
+
+fn track_menu(menu: HMENU, owner: HWND, position: Option<(f32, f32)>, font: Option<HFONT>) -> usize {
     let mut point = windows::Win32::Foundation::POINT::default();
     // SAFETY: point 是本栈变量，owner 是本进程窗口。
     unsafe {
@@ -382,11 +620,16 @@ fn track_menu(
         )
     }
     .0 as usize;
-    // SAFETY: menu 由本函数创建，使用完毕销毁。
+    // SAFETY: menu 由本函数创建，使用完毕销毁；字体在菜单关闭后释放。
     unsafe {
         let _ = DestroyMenu(menu);
+        if let Some(font) = font {
+            let _ = DeleteObject(HGDIOBJ(font.0));
+        }
         let _ = PostMessageW(Some(owner), WM_NULL, WPARAM(0), LPARAM(0));
     }
+    OWNER_FONT.with(|state| state.set(0));
+    OWNER_ITEMS.with(|items| items.borrow_mut().clear());
     command
 }
 

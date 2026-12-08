@@ -60,6 +60,8 @@ pub struct Settings {
     pub sort: SortKey,
     /// 排序方向，默认升序。
     pub descending: bool,
+    /// 是否显示隐藏文件，默认关闭。
+    pub show_hidden: bool,
 }
 
 /// 桌面项排序依据；文件夹始终排在文件前面。
@@ -80,6 +82,7 @@ impl Default for Settings {
             icon_size: IconSize::Small,
             sort: SortKey::Name,
             descending: false,
+            show_hidden: false,
         }
     }
 }
@@ -128,5 +131,6 @@ mod tests {
         assert_eq!(settings.icon_size, IconSize::Small);
         assert_eq!(settings.sort, SortKey::Name);
         assert!(!settings.descending);
+        assert!(!settings.show_hidden);
     }
 }
