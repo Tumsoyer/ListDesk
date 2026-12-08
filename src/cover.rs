@@ -17,13 +17,14 @@ use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
 use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, GWLP_WNDPROC, HWND_BOTTOM, MSG, PM_REMOVE,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
+    EVENT_OBJECT_REORDER, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, GWLP_WNDPROC,
+    GW_HWNDPREV, HWND_TOP, MSG, OBJID_WINDOW, PM_REMOVE, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
     WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_WINDOWPOSCHANGING, WINDOWPOS,
-    CallWindowProcW, DispatchMessageW, EnumWindows, FindWindowExW, FindWindowW, GetClassNameW,
-    GetCursorPos, GetSystemMetrics, GetWindowLongPtrW, GetWindowTextW, GetWindowThreadProcessId,
-    IsWindowVisible, PeekMessageW, SetWindowLongPtrW, SetWindowPos, SM_CXSCREEN,
-    SM_CYSCREEN, TranslateMessage,
+    CallWindowProcW, DispatchMessageW, EnumWindows,
+    FindWindowExW, FindWindowW, GetClassNameW, GetCursorPos, GetSystemMetrics, GetWindow,
+    GetWindowLongPtrW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, PeekMessageW,
+    SetWindowLongPtrW, SetWindowPos, SM_CXSCREEN, SM_CYSCREEN, TranslateMessage,
 };
 
 /// 覆盖窗口标题，同时作为窗口枚举的标识。
@@ -181,19 +182,31 @@ fn eq_ascii(units: &[u16], text: &str) -> bool {
     units.len() == text.len() && units.iter().zip(text.encode_utf16()).all(|(a, b)| *a == b)
 }
 
+/// 桌面宿主上方紧邻的窗口。把覆盖窗口插到它后面，结果就是「桌面之上、普通窗口之下」；
+/// 直接插在宿主后面会落到宿主下方，被原生桌面挡住。
+fn window_above_host(host: HWND) -> HWND {
+    // SAFETY: host 为有效顶层窗口时，GW_HWNDPREV 返回其上方相邻窗口或空。
+    unsafe { GetWindow(host, GW_HWNDPREV) }
+}
+
 /// 把覆盖窗口重新插到桌面宿主之上。由事件钩子和手动「修复桌面层级」调用。
 pub fn reinsert(hwnd: HWND) {
     if REPAIRING.swap(true, Ordering::AcqRel) {
         return;
     }
     let host = desktop_host();
-    log(&format!("reinsert hwnd={hwnd:?} host={host:?}"));
-    if !host.is_null() {
+    let after = if host.is_null() {
+        HWND_TOP
+    } else {
+        window_above_host(host)
+    };
+    log(&format!("reinsert hwnd={hwnd:?} host={host:?} after={after:?}"));
+    if after != hwnd {
         // SAFETY: hwnd 来自当前进程的有效窗口；只改 z-order，不激活、不移动、不缩放。
         let ok = unsafe {
             SetWindowPos(
                 hwnd,
-                host,
+                after,
                 0,
                 0,
                 0,
@@ -218,9 +231,14 @@ unsafe extern "system" fn cover_wndproc(
         let z_order_change = pos.flags & SWP_NOZORDER == 0;
         if z_order_change {
             let host = desktop_host();
-            if !host.is_null() && pos.hwndInsertAfter != host && pos.hwndInsertAfter != HWND_BOTTOM
-            {
-                pos.hwndInsertAfter = host;
+            if !host.is_null() {
+                let after = window_above_host(host);
+                if after == hwnd {
+                    // 已经紧贴桌面宿主上方，保持原位。
+                    pos.flags |= SWP_NOZORDER;
+                } else if pos.hwndInsertAfter != after {
+                    pos.hwndInsertAfter = after;
+                }
             }
         }
     }
@@ -240,6 +258,21 @@ unsafe extern "system" fn winevent_proc(
     _time: u32,
 ) {
     NEEDS_REINSERT.store(true, Ordering::Release);
+}
+
+/// 窗口 z-order 变化：Win+D 会把桌面宿主提到前面而不发前台事件，靠这里补一次校正。
+unsafe extern "system" fn reorder_proc(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    hwnd: HWND,
+    object: i32,
+    child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    if !hwnd.is_null() && object == OBJID_WINDOW && child == 0 {
+        NEEDS_REINSERT.store(true, Ordering::Release);
+    }
 }
 
 /// 后台等待窗口出现、安装子类，并监听前台/最小化事件做层级校正。
@@ -283,6 +316,18 @@ pub fn attach_and_watch(stop: Arc<AtomicBool>) {
             WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
         )
     };
+    // SAFETY: 回调无捕获、只置原子位；只关心顶层窗口的 z-order 变化。
+    let reorder = unsafe {
+        SetWinEventHook(
+            EVENT_OBJECT_REORDER,
+            EVENT_OBJECT_REORDER,
+            ptr::null_mut(),
+            Some(reorder_proc),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        )
+    };
     // 合并窗口事件，避免频繁 SetWindowPos。
     let debounce = Duration::from_millis(40);
     let mut pending = false;
@@ -312,6 +357,12 @@ pub fn attach_and_watch(stop: Arc<AtomicBool>) {
         // SAFETY: hook 由本线程注册且尚未解绑。
         unsafe {
             UnhookWinEvent(hook);
+        }
+    }
+    if !reorder.is_null() {
+        // SAFETY: hook 由本线程注册且尚未解绑。
+        unsafe {
+            UnhookWinEvent(reorder);
         }
     }
 }
