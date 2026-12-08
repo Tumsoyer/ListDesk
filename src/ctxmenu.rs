@@ -31,7 +31,6 @@ pub enum Action {
     Cut,
     Delete,
     Refresh,
-    Repair,
     Quit,
     NewFolder,
     NewDocument(NewDoc),
@@ -42,7 +41,6 @@ pub enum Action {
     SetSortOrder(bool),
 }
 
-const CMD_REPAIR: usize = 0x8000;
 const CMD_QUIT: usize = 0x8001;
 const CMD_REFRESH: usize = 0x8002;
 const CMD_OPEN: usize = 0x8003;
@@ -215,7 +213,6 @@ fn show_background_menu(
         append_sort_menu(menu, sort, descending);
         append_size_menu(menu, icon_size);
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(menu, MF_STRING, CMD_REPAIR, w!("修复桌面层级"));
         let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT, w!("退出"));
     }
     match track_menu(menu, owner, position) {
@@ -245,7 +242,6 @@ fn show_background_menu(
             Action::None
         }
         CMD_REFRESH => Action::Refresh,
-        CMD_REPAIR => Action::Repair,
         CMD_QUIT => Action::Quit,
         CMD_SIZE_SMALL => Action::SetIconSize(IconSize::Small),
         CMD_SIZE_MEDIUM => Action::SetIconSize(IconSize::Medium),

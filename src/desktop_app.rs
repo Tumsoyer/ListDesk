@@ -752,11 +752,6 @@ impl DesktopApp {
             Action::Copy => self.copy_selected(false),
             Action::Cut => self.copy_selected(true),
             Action::Refresh => self.refresh(),
-            Action::Repair => {
-                if let Some(hwnd) = cover::find_cover_window() {
-                    cover::reinsert(hwnd);
-                }
-            }
             Action::Quit => self.quit.store(true, std::sync::atomic::Ordering::Release),
             Action::NewFolder => {
                 if self.settings.write {
