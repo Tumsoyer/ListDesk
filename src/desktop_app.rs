@@ -23,6 +23,15 @@ const DOUBLE_CLICK: std::time::Duration = std::time::Duration::from_millis(500);
 const RENAME_TAG: u32 = 1;
 
 /// 轻量动作日志，便于在真机上定位键盘与剪贴板链路问题；只记动作，不记输入文本。
+/// 剪切中的图标整体降透明度，视觉上与资源管理器一致。
+fn dim_rgba(rgba: &[u8]) -> Vec<u8> {
+    let mut pixels = rgba.to_vec();
+    for pixel in pixels.chunks_exact_mut(4) {
+        pixel[3] = (u16::from(pixel[3]) * 45 / 100) as u8;
+    }
+    pixels
+}
+
 fn action_log(message: &str) {
     use std::io::Write;
     let path = std::env::temp_dir().join("cpui-desktop-actions.log");
@@ -51,6 +60,8 @@ pub struct DesktopApp {
     pending_paste: bool,
     preedit: String,
     rename_select_all: bool,
+    cut_path: Option<PathBuf>,
+    pending_menu: Option<(PathBuf, bool)>,
     last_click: Option<(usize, Instant)>,
     settings: Settings,
     watch: Vec<folderwatch::Watch>,
@@ -82,6 +93,8 @@ impl DesktopApp {
             pending_paste: false,
             preedit: String::new(),
             rename_select_all: false,
+            cut_path: None,
+            pending_menu: None,
             last_click: None,
             settings,
             watch: Vec::new(),
@@ -161,7 +174,7 @@ impl DesktopApp {
         }
     }
 
-    fn copy_selected(&self, cut: bool) {
+    fn copy_selected(&mut self, cut: bool) {
         let Some(index) = self.selected else {
             action_log("copy_skip no_selection");
             return;
@@ -179,11 +192,15 @@ impl DesktopApp {
         } else {
             clipboard::Mode::Copy
         };
-        let written = clipboard::set_files(std::slice::from_ref(&item.path), mode);
+        let path = item.path.clone();
+        let written = clipboard::set_files(std::slice::from_ref(&path), mode);
         action_log(&format!(
             "clipboard_set cut={cut} written={written} path={}",
-            item.path.display()
+            path.display()
         ));
+        if written {
+            self.cut_path = cut.then_some(path);
+        }
     }
 
     fn paste(&mut self) {
@@ -203,9 +220,40 @@ impl DesktopApp {
         match shell_items::paste_files(&files.paths, remove) {
             Ok(()) => {
                 action_log("paste_ok");
+                if remove {
+                    self.cut_path = None;
+                }
                 self.refresh();
             }
             Err(error) => action_log(&format!("paste_fail error={error}")),
+        }
+    }
+
+    fn show_pending_menu(&mut self) {
+        let Some((path, background)) = self.pending_menu.take() else {
+            return;
+        };
+        let hwnd = cover::find_cover_window().unwrap_or(std::ptr::null_mut());
+        let action = ctxmenu::show(
+            &path,
+            background,
+            windows::Win32::Foundation::HWND(hwnd),
+            self.settings.write,
+        );
+        action_log(&format!("menu_action={action:?}"));
+        match action {
+            Action::Open => self.open_selected(),
+            Action::Rename => self.start_rename(),
+            Action::Copy => self.copy_selected(false),
+            Action::Cut => self.copy_selected(true),
+            Action::Refresh => self.refresh(),
+            Action::Repair => {
+                if let Some(hwnd) = cover::find_cover_window() {
+                    cover::reinsert(hwnd);
+                }
+            }
+            Action::Quit => self.quit.store(true, std::sync::atomic::Ordering::Release),
+            Action::None => {}
         }
     }
 
@@ -214,53 +262,47 @@ impl DesktopApp {
             self.paste();
         }
         if let Some(point) = self.pending_click.take() {
-            if self.renaming.is_some() {
+            let was_renaming = self.renaming.is_some();
+            if was_renaming {
                 self.commit_rename();
             }
             let hit = layout::hit_test(&self.tiles, point);
+            let was_selected = hit.is_some() && self.selected == hit;
             self.selected = hit;
             // 点在图标上要让桌面拿到键盘，F2 / 方向键才可用。
             self.want_focus |= hit.is_some();
             let now = Instant::now();
             let double = hit.is_some()
-                && self.last_click.is_some_and(|(index, at)| index == hit.unwrap() && now.duration_since(at) < DOUBLE_CLICK);
-            self.last_click = hit.map(|index| (index, now));
+                && self
+                    .last_click
+                    .is_some_and(|(index, at)| Some(index) == hit && now.duration_since(at) < DOUBLE_CLICK);
             if double {
                 self.open_selected();
+                self.last_click = None;
+            } else {
+                // 已选中项上再单击一次（慢双击）进入重命名。
+                if was_selected && !was_renaming {
+                    self.start_rename();
+                }
+                self.last_click = hit.map(|index| (index, now));
             }
         }
 
         if let Some(point) = self.pending_right_click.take() {
+            if self.renaming.is_some() {
+                self.commit_rename();
+            }
             let hit = layout::hit_test(&self.tiles, point);
             self.selected = hit;
-            if let Some(dir) = shell_items::desktop_dir() {
-                let (path, background) = match hit.and_then(|index| self.items.get(index)) {
-                    Some(item) => (item.path.clone(), false),
-                    None => (dir, true),
-                };
-                let hwnd = cover::find_cover_window().unwrap_or(std::ptr::null_mut());
-                let action = ctxmenu::show(
-                    &path,
-                    background,
-                    windows::Win32::Foundation::HWND(hwnd),
-                    self.settings.write,
-                );
-                action_log(&format!("menu_action={action:?}"));
-                match action {
-                    Action::Open => self.open_selected(),
-                    Action::Rename => self.start_rename(),
-                    Action::Copy => self.copy_selected(false),
-                    Action::Cut => self.copy_selected(true),
-                    Action::Refresh => self.refresh(),
-                    Action::Repair => {
-                        if let Some(hwnd) = cover::find_cover_window() {
-                            cover::reinsert(hwnd);
-                        }
-                    }
-                    Action::Quit => self.quit.store(true, std::sync::atomic::Ordering::Release),
-                    Action::None => {}
-                }
-            }
+            let Some(dir) = shell_items::desktop_dir() else {
+                return;
+            };
+            let (path, background) = match hit.and_then(|index| self.items.get(index)) {
+                Some(item) => (item.path.clone(), false),
+                None => (dir, true),
+            };
+            // 延后一帧显示菜单，让新选中项的底色先画出来。
+            self.pending_menu = Some((path, background));
         }
 
         let keys = std::mem::take(&mut self.pending_keys);
@@ -406,6 +448,12 @@ impl App for DesktopApp {
                 ui.set_ime_caret(&area, Rect::new(tile.x + 22.0, tile.y + 2.0, 1.0, 16.0));
             }
         });
+        if self.pending_menu.is_some()
+            && let Some(waker) = &self.waker
+        {
+            // 本帧先把新选中项画出来，下一帧再弹菜单。
+            waker.wake();
+        }
     }
 
     fn paint(&mut self, tag: u32, frame: &mut Frame<'_>, rect: Rect) {
@@ -422,8 +470,14 @@ impl App for DesktopApp {
                     Color::hex(0x2563eb).alpha(0.35),
                 );
             }
+            let cut = self.cut_path.as_ref() == Some(&item.path);
             if let Some((width, height, rgba)) = &item.icon {
-                frame.pixels((tile.x, tile.y), *width, *height, rgba, clip);
+                if cut {
+                    let dimmed = dim_rgba(rgba);
+                    frame.pixels((tile.x, tile.y), *width, *height, &dimmed, clip);
+                } else {
+                    frame.pixels((tile.x, tile.y), *width, *height, rgba, clip);
+                }
             }
             let text_x = tile.x + 22.0;
             let baseline = tile.y + 14.0;
@@ -432,7 +486,13 @@ impl App for DesktopApp {
             } else {
                 Color::hex(0xffffff)
             };
-            frame.text(font, (text_x + 1.0, baseline + 1.0), &item.name, Color::hex(0x000000).alpha(0.8), clip);
+            let ink = if cut { ink.alpha(0.4) } else { ink };
+            let shadow = if cut {
+                Color::hex(0x000000).alpha(0.3)
+            } else {
+                Color::hex(0x000000).alpha(0.8)
+            };
+            frame.text(font, (text_x + 1.0, baseline + 1.0), &item.name, shadow, clip);
             frame.text(font, (text_x, baseline), &item.name, ink, clip);
             if self.renaming.as_ref().is_some_and(|(index, _)| *index == tile.index) {
                 let name = &self.renaming.as_ref().unwrap().1;
@@ -455,6 +515,18 @@ impl App for DesktopApp {
                     Rect::new(text_x + box_width - 1.0, tile.y, 1.0, box_height),
                     border,
                 );
+                if self.rename_select_all && self.preedit.is_empty() {
+                    // 首次输入会替换旧名字，用蓝色底提示整段已选中。
+                    frame.rect(
+                        Rect::new(
+                            text_x + 3.0,
+                            tile.y + 2.0,
+                            name.chars().count() as f32 * 8.0,
+                            17.0,
+                        ),
+                        Color::hex(0xbfdbfe),
+                    );
+                }
                 frame.text(font, (text_x + 3.0, baseline + 2.0), name, Color::hex(0x000000), clip);
                 if !self.preedit.is_empty() {
                     let preedit_x = text_x + 3.0 + name.chars().count() as f32 * 8.0;
@@ -471,6 +543,13 @@ impl App for DesktopApp {
                         Color::hex(0x1d4ed8),
                     );
                 }
+                let caret_x = text_x
+                    + 3.0
+                    + (name.chars().count() + self.preedit.chars().count()) as f32 * 8.0;
+                frame.rect(
+                    Rect::new(caret_x, tile.y + 3.0, 2.0, 15.0),
+                    Color::hex(0x111827),
+                );
             }
         }
     }
@@ -515,6 +594,8 @@ impl App for DesktopApp {
                 self.wallpaper_watch = wallpaper::watch(waker.clone(), Arc::clone(&self.stop));
             }
         } else if self.started {
+            // 菜单延后到下一帧，右键时新选中项的底色已经显示出来。
+            self.show_pending_menu();
             self.process_drops();
             self.process_input();
             let mut changed = false;
