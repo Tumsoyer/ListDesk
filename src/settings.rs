@@ -1,6 +1,6 @@
 //! 独立配置：桌面接管、写操作与图标大小档位。
 //!
-//! 默认关闭桌面接管与写操作，图标大小默认为「小」，与资源管理器列表模式一致。
+//! 默认开启桌面接管与写操作；首次运行自动生成 settings.txt，所有开关都能在界面里切换。
 
 use std::path::PathBuf;
 
@@ -69,9 +69,9 @@ impl IconSize {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Settings {
-    /// 桌面接管开关，默认关闭。
+    /// 桌面接管开关，默认开启。
     pub takeover: bool,
-    /// 改名、删除、新建等写操作开关，默认关闭。
+    /// 改名、删除、新建等写操作开关，默认开启。
     pub write: bool,
     /// 列表图标大小档位，默认「小」。
     pub icon_size: IconSize,
@@ -115,8 +115,8 @@ impl SortKey {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            takeover: false,
-            write: false,
+            takeover: true,
+            write: true,
             icon_size: IconSize::Small,
             sort: SortKey::Name,
             descending: false,
@@ -136,9 +136,11 @@ impl Settings {
 
     pub fn load() -> Self {
         let mut settings = Self::default();
+        let mut loaded = false;
         if let Some(path) = Self::config_path()
             && let Ok(text) = std::fs::read_to_string(path)
         {
+            loaded = true;
             for line in text.lines() {
                 let line = line.trim();
                 let Some((key, value)) = line.split_once('=') else {
@@ -169,6 +171,10 @@ impl Settings {
         }
         if std::env::var_os("CPUIDESKTOP_ENABLE_WRITE").is_some() {
             settings.write = true;
+        }
+        if !loaded {
+            // 首次运行直接生成配置文件，用户不需要手工创建或编辑。
+            let _ = settings.save();
         }
         settings
     }

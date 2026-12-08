@@ -707,6 +707,20 @@ impl DesktopApp {
         self.refresh();
     }
 
+    fn apply_writable(&mut self, writable: bool) {
+        if self.settings.write == writable {
+            return;
+        }
+        self.settings.write = writable;
+        action_log(&format!("writable_set write={writable}"));
+        if let Err(error) = self.settings.save() {
+            action_log(&format!("settings_save_fail error={error}"));
+        }
+        if !writable {
+            self.cut_paths.clear();
+        }
+    }
+
     fn open_keyboard_menu(&mut self) {
         if let Some(index) = self.selected {
             if let Some(item) = self.items.get(index) {
@@ -781,6 +795,7 @@ impl DesktopApp {
             Action::SetIconSize(size) => self.apply_icon_size(size),
             Action::SetSort(sort) => self.apply_sort(sort),
             Action::SetSortOrder(descending) => self.apply_sort_order(descending),
+            Action::SetWritable(writable) => self.apply_writable(writable),
             Action::None => {}
         }
     }

@@ -39,6 +39,7 @@ pub enum Action {
     SetIconSize(IconSize),
     SetSort(SortKey),
     SetSortOrder(bool),
+    SetWritable(bool),
 }
 
 const CMD_QUIT: usize = 0x8001;
@@ -62,6 +63,7 @@ const CMD_SORT_KIND: usize = 0x8042;
 const CMD_SORT_MODIFIED: usize = 0x8043;
 const CMD_SORT_ASC: usize = 0x8044;
 const CMD_SORT_DESC: usize = 0x8045;
+const CMD_TOGGLE_WRITE: usize = 0x8046;
 const CMD_NEW_FOLDER: usize = 0x8030;
 const CMD_NEW_TEXT: usize = 0x8031;
 const CMD_NEW_WORD: usize = 0x8032;
@@ -213,6 +215,14 @@ fn show_background_menu(
         append_sort_menu(menu, sort, descending);
         append_size_menu(menu, icon_size);
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        // 写操作开关直接放进菜单，用户不需要编辑配置文件。
+        let write_flags = if writable {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING
+        };
+        let _ = AppendMenuW(menu, write_flags, CMD_TOGGLE_WRITE, w!("允许修改桌面项"));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT, w!("退出"));
     }
     match track_menu(menu, owner, position) {
@@ -252,6 +262,7 @@ fn show_background_menu(
         CMD_SORT_MODIFIED => Action::SetSort(SortKey::Modified),
         CMD_SORT_ASC => Action::SetSortOrder(false),
         CMD_SORT_DESC => Action::SetSortOrder(true),
+        CMD_TOGGLE_WRITE => Action::SetWritable(!writable),
         _ => Action::None,
     }
 }
