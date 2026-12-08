@@ -753,6 +753,7 @@ impl DesktopApp {
             Action::Cut => self.copy_selected(true),
             Action::Refresh => self.refresh(),
             Action::Quit => self.quit.store(true, std::sync::atomic::Ordering::Release),
+            Action::Paste => self.paste(),
             Action::NewFolder => {
                 if self.settings.write {
                     match shell_items::new_folder() {

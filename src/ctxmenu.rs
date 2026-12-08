@@ -12,22 +12,23 @@ use std::path::Path;
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CreateFontIndirectW, DeleteObject, DrawTextW, FillRect, GetDC, GetSysColor, GetSysColorBrush,
-    GetTextMetricsW, ReleaseDC, SelectObject, SetBkMode, SetTextColor, COLOR_GRAYTEXT,
-    COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_MENU, COLOR_MENUTEXT, DT_CALCRECT, DT_LEFT,
-    DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HGDIOBJ, HFONT, TEXTMETRICW, TRANSPARENT,
+    CreateFontIndirectW, CreateRoundRectRgn, CreateSolidBrush, DeleteObject, DrawTextW, FillRect,
+    GetDC, GetSysColor, GetSysColorBrush, GetTextMetricsW, ReleaseDC, SelectObject, SetBkMode,
+    SetTextColor, SetWindowRgn, WindowFromDC, COLOR_GRAYTEXT, COLOR_MENU, COLOR_MENUTEXT,
+    DEFAULT_CHARSET, DT_CALCRECT, DT_CENTER, DT_LEFT, DT_SINGLELINE, DT_VCENTER, FW_NORMAL,
+    HBRUSH, HDC, HGDIOBJ, HFONT, LOGFONTW, TEXTMETRICW, TRANSPARENT,
 };
 use windows::Win32::UI::Controls::{
     DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_DISABLED, ODS_SELECTED, ODT_MENU,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, HMENU, IDYES, MB_ICONQUESTION,
-    MB_YESNO, MENUINFO, MF_OWNERDRAW, MF_POPUP, MF_SEPARATOR, MIM_STYLE, MNS_NOCHECK,
-    MessageBoxW, NONCLIENTMETRICSW, PostMessageW, SPI_GETNONCLIENTMETRICS, SW_SHOWNORMAL,
-    SetForegroundWindow, SetMenuInfo, SystemParametersInfoW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_DRAWITEM, WM_MEASUREITEM,
-    WM_NULL,
+    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, GetWindowRect, HMENU, IDYES,
+    MB_ICONQUESTION, MB_YESNO, MENUINFO, MF_OWNERDRAW, MF_POPUP, MF_SEPARATOR, MIM_STYLE,
+    MNS_NOCHECK, MessageBoxW, NONCLIENTMETRICSW, PostMessageW, SPI_GETNONCLIENTMETRICS,
+    SW_SHOWNORMAL, SetForegroundWindow, SetMenuInfo, SystemParametersInfoW,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    TrackPopupMenu, WM_DRAWITEM, WM_MEASUREITEM, WM_NULL,
 };
 
 use crate::clipboard;
@@ -45,6 +46,7 @@ pub enum Action {
     Delete,
     Refresh,
     Quit,
+    Paste,
     NewFolder,
     NewDocument(NewDoc),
     UndoDelete,
@@ -76,6 +78,7 @@ const CMD_SORT_MODIFIED: usize = 0x8043;
 const CMD_SORT_ASC: usize = 0x8044;
 const CMD_SORT_DESC: usize = 0x8045;
 const CMD_NEW_FOLDER: usize = 0x8030;
+const CMD_PASTE: usize = 0x8039;
 const CMD_NEW_TEXT: usize = 0x8031;
 const CMD_NEW_WORD: usize = 0x8032;
 const CMD_NEW_EXCEL: usize = 0x8033;
@@ -214,6 +217,9 @@ fn show_background_menu(
         append_separator(menu);
     }
     if writable {
+        if clipboard::files().is_some() {
+            append_item(menu, CMD_PASTE, "粘贴");
+        }
         append_item(menu, CMD_NEW_FOLDER, "新建文件夹");
         append_new_document_menu(menu);
         append_separator(menu);
@@ -229,6 +235,7 @@ fn show_background_menu(
     match track_menu(menu, owner, position, font) {
         CMD_UNDO_DELETE => Action::UndoDelete,
         CMD_REDO_DELETE => Action::RedoDelete,
+        CMD_PASTE => Action::Paste,
         CMD_NEW_FOLDER => Action::NewFolder,
         CMD_NEW_TEXT => Action::NewDocument(NewDoc::Text),
         CMD_NEW_WORD => Action::NewDocument(NewDoc::Word),
@@ -347,6 +354,12 @@ thread_local! {
     static OWNER_ITEMS: RefCell<Vec<OwnerItem>> = const { RefCell::new(Vec::new()) };
     /// 当前弹出菜单使用的系统字体；菜单结束后清零。
     static OWNER_FONT: Cell<isize> = const { Cell::new(0) };
+    /// 勾选标记与子菜单箭头使用 Marlett 字体，与原生菜单一致。
+    static OWNER_MARK_FONT: Cell<isize> = const { Cell::new(0) };
+    /// 悬停用的浅色高亮画刷；按菜单背景色推导，避免刺眼的系统蓝。
+    static OWNER_HOVER: Cell<isize> = const { Cell::new(0) };
+    /// 已经设置过圆角区域的菜单窗口，避免每次重绘都重复设置。
+    static OWNER_MENU_WINDOW: Cell<isize> = const { Cell::new(0) };
 }
 
 /// 处理自绘菜单的测量与绘制消息；返回 Some(1) 表示已处理，原窗口过程不必再转发。
@@ -409,7 +422,7 @@ fn push_item(text: &str, submenu: bool, checked: bool, handle: isize) -> usize {
     })
 }
 
-/// 菜单不保留勾选栏，自绘项从左边直接开始，宽度也不会多出一列。
+/// 自绘项不使用系统勾选栏；勾选标记由本模块绘制。
 fn mark_no_check(menu: HMENU) {
     let info = MENUINFO {
         cbSize: std::mem::size_of::<MENUINFO>() as u32,
@@ -448,6 +461,16 @@ pub fn begin_menu() -> Option<HFONT> {
         font.lfHeight = -12;
     }
     font.lfWidth = 0;
+    // 原生菜单的勾选与箭头是 Marlett 字体图形，按菜单字号同样创建一份。
+    let mark = marlett_font(font.lfHeight);
+    OWNER_MARK_FONT.with(|state| {
+        state.set(mark.map(|handle| handle.0 as isize).unwrap_or(0));
+    });
+    let hover = hover_brush();
+    OWNER_HOVER.with(|state| {
+        state.set(hover.map(|brush| brush.0 as isize).unwrap_or(0));
+    });
+    OWNER_MENU_WINDOW.with(|state| state.set(0));
     // SAFETY: font 是系统填充的 LOGFONTW，只读。
     let handle = unsafe { CreateFontIndirectW(&font) };
     if handle.is_invalid() {
@@ -459,14 +482,92 @@ pub fn begin_menu() -> Option<HFONT> {
     }
 }
 
+/// 创建 Marlett 字体；它用普通字符绘制原生菜单的对勾与子菜单箭头。
+fn marlett_font(height: i32) -> Option<HFONT> {
+    let mut font = LOGFONTW::default();
+    font.lfHeight = height;
+    font.lfWeight = FW_NORMAL.0 as i32;
+    font.lfCharSet = DEFAULT_CHARSET;
+    for (slot, unit) in font
+        .lfFaceName
+        .iter_mut()
+        .zip("Marlett".encode_utf16())
+    {
+        *slot = unit;
+    }
+    // SAFETY: font 是本栈变量，face name 以 NUL 结尾。
+    let handle = unsafe { CreateFontIndirectW(&font) };
+    if handle.is_invalid() { None } else { Some(handle) }
+}
+
+/// 由菜单背景色推导浅色悬停色：浅色背景略压暗，深色背景略提亮。
+fn hover_brush() -> Option<HBRUSH> {
+    let background = unsafe { GetSysColor(COLOR_MENU) };
+    let r = (background & 0xFF) as i32;
+    let g = ((background >> 8) & 0xFF) as i32;
+    let b = ((background >> 16) & 0xFF) as i32;
+    let light = (r + g + b) / 3 > 140;
+    let shift = |value: i32| -> u32 {
+        if light {
+            value.saturating_sub(14) as u32
+        } else {
+            (value + 24).min(255) as u32
+        }
+    };
+    let color = COLORREF(shift(r) | (shift(g) << 8) | (shift(b) << 16));
+    // SAFETY: 只创建 GDI 画刷，失败时返回空句柄。
+    let brush = unsafe { CreateSolidBrush(color) };
+    if brush.is_invalid() { None } else { Some(brush) }
+}
+
+/// 给菜单窗口加圆角区域，接近 Windows 11 原生菜单的外观。
+fn round_menu_window(hdc: HDC) {
+    // SAFETY: hdc 是绘制消息提供的菜单 DC。
+    let window = unsafe { WindowFromDC(hdc) };
+    if window.0.is_null() {
+        return;
+    }
+    if OWNER_MENU_WINDOW.with(Cell::get) == window.0 as isize {
+        return;
+    }
+    let mut rect = RECT::default();
+    // SAFETY: window 有效，rect 是本栈变量。
+    if unsafe { GetWindowRect(window, &mut rect) }.is_err() {
+        return;
+    }
+    let width = rect.right - rect.left;
+    let height = rect.bottom - rect.top;
+    if width <= 0 || height <= 0 {
+        return;
+    }
+    let radius = 16;
+    // SAFETY: 只创建区域；成功后所有权交给窗口系统。
+    let region = unsafe { CreateRoundRectRgn(0, 0, width + 1, height + 1, radius, radius) };
+    if region.is_invalid() {
+        return;
+    }
+    if unsafe { SetWindowRgn(window, Some(region), true) } != 0 {
+        OWNER_MENU_WINDOW.with(|state| state.set(window.0 as isize));
+    }
+}
+
 /// 菜单结束：释放字体并清空文案。
 pub fn finish_menu(font: Option<HFONT>) {
     OWNER_FONT.with(|state| state.set(0));
+    let mark = OWNER_MARK_FONT.with(|state| state.replace(0));
+    let hover = OWNER_HOVER.with(|state| state.replace(0));
+    OWNER_MENU_WINDOW.with(|state| state.set(0));
     OWNER_ITEMS.with(|items| items.borrow_mut().clear());
-    // SAFETY: 字体由 begin_menu 创建，使用完毕后释放。
-    if let Some(font) = font {
-        unsafe {
+    // SAFETY: 字体与画刷由 begin_menu 创建，使用完毕后释放。
+    unsafe {
+        if let Some(font) = font {
             let _ = DeleteObject(HGDIOBJ(font.0));
+        }
+        if mark != 0 {
+            let _ = DeleteObject(HGDIOBJ(mark as *mut core::ffi::c_void));
+        }
+        if hover != 0 {
+            let _ = DeleteObject(HGDIOBJ(hover as *mut core::ffi::c_void));
         }
     }
 }
@@ -560,21 +661,23 @@ fn draw_item(item: &DRAWITEMSTRUCT) {
     let selected = item.itemState.0 & ODS_SELECTED.0 != 0;
     let disabled = item.itemState.0 & ODS_DISABLED.0 != 0;
     let font = OWNER_FONT.with(Cell::get);
+    let mark_font = OWNER_MARK_FONT.with(Cell::get);
     let hdc = item.hDC;
     if hdc.0.is_null() {
         return;
     }
     // SAFETY: 绘制消息给出的 DC 与矩形均有效，绘制范围由 rcItem 限定。
     unsafe {
-        let background = GetSysColorBrush(if selected { COLOR_HIGHLIGHT } else { COLOR_MENU });
-        let _ = FillRect(hdc, &item.rcItem, background);
-        let color = if disabled {
-            COLOR_GRAYTEXT
-        } else if selected {
-            COLOR_HIGHLIGHTTEXT
+        round_menu_window(hdc);
+        // 悬停用按菜单背景推导的浅色高亮，而不是列表选择用的蓝色。
+        let hover = OWNER_HOVER.with(Cell::get);
+        let background = if selected && hover != 0 {
+            HBRUSH(hover as *mut core::ffi::c_void)
         } else {
-            COLOR_MENUTEXT
+            GetSysColorBrush(COLOR_MENU)
         };
+        let _ = FillRect(hdc, &item.rcItem, background);
+        let color = if disabled { COLOR_GRAYTEXT } else { COLOR_MENUTEXT };
         let _ = SetTextColor(hdc, COLORREF(GetSysColor(color)));
         let _ = SetBkMode(hdc, TRANSPARENT);
         let previous = if font != 0 {
@@ -587,29 +690,41 @@ fn draw_item(item: &DRAWITEMSTRUCT) {
         rect.right -= pad(if submenu { MENU_ARROW_PAD } else { MENU_RIGHT_PAD });
         let mut units: Vec<u16> = text.encode_utf16().collect();
         let _ = DrawTextW(hdc, &mut units, &mut rect, DT_SINGLELINE | DT_VCENTER | DT_LEFT);
-        if checked {
-            // 勾选栏里的对勾与原生位置一致。
-            let mut mark: Vec<u16> = "✓".encode_utf16().collect();
-            let mut mark_rect = item.rcItem;
-            mark_rect.left += pad(MENU_CHECK_PAD);
-            mark_rect.right = mark_rect.left + pad(16.0);
-            let _ = DrawTextW(
-                hdc,
-                &mut mark,
-                &mut mark_rect,
-                DT_SINGLELINE | DT_VCENTER | DT_LEFT,
-            );
-        }
-        if submenu {
-            let mut arrow: Vec<u16> = "›".encode_utf16().collect();
-            let mut arrow_rect = item.rcItem;
-            arrow_rect.right -= pad(6.0);
-            let _ = DrawTextW(
-                hdc,
-                &mut arrow,
-                &mut arrow_rect,
-                DT_SINGLELINE | DT_VCENTER | DT_RIGHT,
-            );
+        if checked || submenu {
+            let mark_previous = if mark_font != 0 {
+                SelectObject(hdc, HGDIOBJ(mark_font as *mut core::ffi::c_void))
+            } else {
+                HGDIOBJ(std::ptr::null_mut())
+            };
+            if checked {
+                // Marlett 的 'a' 就是原生菜单里的对勾。
+                let mut mark: Vec<u16> = vec![b'a' as u16];
+                let mut mark_rect = item.rcItem;
+                mark_rect.left += pad(MENU_CHECK_PAD);
+                mark_rect.right = mark_rect.left + pad(16.0);
+                let _ = DrawTextW(
+                    hdc,
+                    &mut mark,
+                    &mut mark_rect,
+                    DT_SINGLELINE | DT_VCENTER | DT_CENTER,
+                );
+            }
+            if submenu {
+                // Marlett 的 '4' 是原生菜单的右向子菜单箭头。
+                let mut arrow: Vec<u16> = vec![b'4' as u16];
+                let mut arrow_rect = item.rcItem;
+                arrow_rect.right -= pad(4.0);
+                arrow_rect.left = arrow_rect.right - pad(14.0);
+                let _ = DrawTextW(
+                    hdc,
+                    &mut arrow,
+                    &mut arrow_rect,
+                    DT_SINGLELINE | DT_VCENTER | DT_CENTER,
+                );
+            }
+            if mark_font != 0 {
+                let _ = SelectObject(hdc, mark_previous);
+            }
         }
         if font != 0 {
             let _ = SelectObject(hdc, previous);
