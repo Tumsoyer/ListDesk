@@ -8,6 +8,7 @@ use std::time::Instant;
 use cpui::{App, AppControl, Bitmap, Color, Font, Frame, Key, Rect, Sizing, Ui, Waker, Window};
 
 use crate::cover;
+use crate::ctxmenu::{self, Action};
 use crate::folderwatch;
 use crate::layout::{self, Move};
 use crate::settings::Settings;
@@ -27,6 +28,7 @@ pub struct DesktopApp {
     selected: Option<usize>,
     renaming: Option<(usize, String)>,
     pending_click: Option<(f32, f32)>,
+    pending_right_click: Option<(f32, f32)>,
     pending_keys: Vec<Key>,
     pending_text: String,
     pending_drops: Vec<PathBuf>,
@@ -54,6 +56,7 @@ impl DesktopApp {
             selected: None,
             renaming: None,
             pending_click: None,
+            pending_right_click: None,
             pending_keys: Vec::new(),
             pending_text: String::new(),
             pending_drops: Vec::new(),
@@ -129,6 +132,29 @@ impl DesktopApp {
             self.last_click = hit.map(|index| (index, now));
             if double {
                 self.open_selected();
+            }
+        }
+
+        if let Some(point) = self.pending_right_click.take() {
+            let hit = layout::hit_test(&self.tiles, point);
+            self.selected = hit;
+            if let Some(dir) = shell_items::desktop_dir() {
+                let (path, background) = match hit.and_then(|index| self.items.get(index)) {
+                    Some(item) => (item.path.clone(), false),
+                    None => (dir, true),
+                };
+                let hwnd = cover::find_cover_window().unwrap_or(std::ptr::null_mut());
+                match ctxmenu::show(&path, background, windows::Win32::Foundation::HWND(hwnd)) {
+                    Action::Open => self.open_selected(),
+                    Action::Refresh => self.refresh(),
+                    Action::Repair => {
+                        if let Some(hwnd) = cover::find_cover_window() {
+                            cover::reinsert(hwnd);
+                        }
+                    }
+                    Action::Quit => self.quit.store(true, std::sync::atomic::Ordering::Release),
+                    Action::None => {}
+                }
             }
         }
 
@@ -209,6 +235,12 @@ impl App for DesktopApp {
                 self.pending_click = Some(pointer);
             }
         }
+        if input.secondary {
+            let pointer = ui.pointer().or_else(cover::cursor_position);
+            if let Some(pointer) = pointer {
+                self.pending_right_click = Some(pointer);
+            }
+        }
         self.pending_keys.extend(input.keys.iter().copied());
         if !input.dropped.is_empty() {
             self.pending_drops.extend(input.dropped.iter().cloned());
@@ -218,6 +250,7 @@ impl App for DesktopApp {
         }
         if !self.notified
             && (self.pending_click.is_some()
+                || self.pending_right_click.is_some()
                 || !self.pending_keys.is_empty()
                 || !self.pending_text.is_empty()
                 || !self.pending_drops.is_empty())
@@ -326,6 +359,10 @@ impl App for DesktopApp {
                 .is_some_and(wallpaper::Watch::take_changed)
             {
                 self.wallpaper = wallpaper::load();
+            }
+            if self.quit.load(std::sync::atomic::Ordering::Acquire) {
+                app.quit();
+                return;
             }
         }
         if self.settings.takeover && !just_opened && app.windows().is_empty() {

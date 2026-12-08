@@ -1,4 +1,5 @@
 mod cover;
+mod ctxmenu;
 mod desktop_app;
 mod folderwatch;
 mod layout;

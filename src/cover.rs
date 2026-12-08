@@ -20,8 +20,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     EVENT_OBJECT_REORDER, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, GWLP_WNDPROC,
     GW_HWNDPREV, HWND_TOP, MSG, OBJID_WINDOW, PM_REMOVE, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_WINDOWPOSCHANGING, WINDOWPOS,
-    CallWindowProcW, DispatchMessageW, EnumWindows,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_DRAWITEM, WM_INITMENUPOPUP, WM_MEASUREITEM,
+    WM_MENUCHAR, WM_WINDOWPOSCHANGING, WINDOWPOS, CallWindowProcW, DispatchMessageW, EnumWindows,
     FindWindowExW, FindWindowW, GetClassNameW, GetCursorPos, GetSystemMetrics, GetWindow,
     GetWindowLongPtrW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, PeekMessageW,
     SetWindowLongPtrW, SetWindowPos, SM_CXSCREEN, SM_CYSCREEN, TranslateMessage,
@@ -225,6 +225,11 @@ unsafe extern "system" fn cover_wndproc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if matches!(umsg, WM_INITMENUPOPUP | WM_DRAWITEM | WM_MEASUREITEM | WM_MENUCHAR)
+        && let Some(result) = crate::ctxmenu::handle_menu_message(umsg, wparam, lparam)
+    {
+        return result;
+    }
     if umsg == WM_WINDOWPOSCHANGING && !REPAIRING.load(Ordering::Acquire) {
         // SAFETY: WM_WINDOWPOSCHANGING 的 lParam 按 Win32 约定指向 WINDOWPOS。
         let pos = unsafe { &mut *(lparam as *mut WINDOWPOS) };
