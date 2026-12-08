@@ -1,0 +1,302 @@
+//! 桌面覆盖窗口的 Win32 层：定位 CPUI/winit 窗口、固定 z-order、事件驱动校正。
+//!
+//! CPUI 0.1.4 没有公开窗口句柄或显示器 API，因此这里按进程与标题枚举窗口取得 HWND。
+//! 层级不用 `WS_EX_TOPMOST`，而是把窗口钉在 Explorer 桌面宿主之上、普通窗口之下。
+
+#![allow(unsafe_code)]
+
+use std::ptr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::thread;
+use std::time::Duration;
+
+use windows_sys::core::BOOL;
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, GWLP_WNDPROC, HWND_BOTTOM, MSG, PM_REMOVE,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_WINDOWPOSCHANGING, WINDOWPOS,
+    CallWindowProcW, DispatchMessageW, EnumWindows, FindWindowExW, FindWindowW, GetClassNameW,
+    GetSystemMetrics, GetWindowLongPtrW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
+    PeekMessageW, SetWindowLongPtrW, SetWindowPos, SM_CXSCREEN, SM_CYSCREEN, TranslateMessage,
+};
+
+/// 覆盖窗口标题，同时作为窗口枚举的标识。
+pub const COVER_TITLE: &str = "cpui-desktop-cover";
+
+/// 排查层级时可用 CPUIDESKTOP_COVER_LOG=1 打开临时日志。
+fn log(message: &str) {
+    use std::io::Write;
+    if std::env::var_os("CPUIDESKTOP_COVER_LOG").is_none() {
+        return;
+    }
+    let path = std::env::temp_dir().join("cpui-desktop-cover.log");
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(file, "{message}");
+    }
+}
+/// 重排期间跳过子类中的层级改写，避免递归。
+static REPAIRING: AtomicBool = AtomicBool::new(false);
+/// 原窗口过程；经典子类必须自己转发。
+static ORIGINAL_WNDPROC: AtomicIsize = AtomicIsize::new(0);
+/// 事件钩子只置位，真正的 SetWindowPos 在钩子线程里合并后执行。
+static NEEDS_REINSERT: AtomicBool = AtomicBool::new(false);
+
+type WndProc = unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT;
+
+/// 覆盖窗口的 CPUI 选项：铺满主屏但少一行，任务栏始终可见。
+pub fn options() -> cpui::Options {
+    // SAFETY: 只读系统指标，无参数。
+    let width = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+    // SAFETY: 只读系统指标，无参数。
+    let height = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+    cpui::Options::new(COVER_TITLE)
+        .size(width as f32, (height - 1).max(1) as f32)
+        .position(0, 0)
+        .resizable(false)
+        .decorations(false)
+        .transparent(true)
+        .focused(false)
+        .skip_taskbar(true)
+        .click_through(false)
+}
+
+struct FindWindowCtx {
+    pid: u32,
+    title: String,
+    found: HWND,
+}
+
+/// 在当前进程里按标题找 CPUI 创建的顶层窗口。
+pub fn find_cover_window() -> Option<HWND> {
+    let mut ctx = FindWindowCtx {
+        // SAFETY: 只读当前进程 ID。
+        pid: unsafe { GetCurrentProcessId() },
+        title: COVER_TITLE.to_owned(),
+        found: ptr::null_mut(),
+    };
+    // SAFETY: 回调只在本次调用期间借用 ctx，窗口句柄由系统保证有效。
+    unsafe {
+        EnumWindows(
+            Some(enum_find_cover),
+            &mut ctx as *mut FindWindowCtx as LPARAM,
+        );
+    }
+    (!ctx.found.is_null()).then_some(ctx.found)
+}
+
+unsafe extern "system" fn enum_find_cover(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    // SAFETY: lParam 是调用方在栈上传入的上下文指针，回调期间有效。
+    let ctx = unsafe { &mut *(lparam as *mut FindWindowCtx) };
+    // SAFETY: hwnd 来自 EnumWindows，回调期间有效。
+    if unsafe { IsWindowVisible(hwnd) } == 0 {
+        return 1;
+    }
+    let mut pid = 0u32;
+    // SAFETY: hwnd 有效，pid 是本栈上的变量。
+    unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+    if pid != ctx.pid {
+        return 1;
+    }
+    let mut units = [0u16; 256];
+    // SAFETY: hwnd 有效，缓冲区容量与传入长度一致。
+    let len = unsafe { GetWindowTextW(hwnd, units.as_mut_ptr(), units.len() as i32) } as usize;
+    if len == 0 || len >= units.len() {
+        return 1;
+    }
+    if String::from_utf16_lossy(&units[..len]) == ctx.title {
+        ctx.found = hwnd;
+        return 0;
+    }
+    1
+}
+
+struct FindWorkerCtx {
+    found: HWND,
+}
+
+/// Explorer 桌面宿主：优先 Progman，其次带 SHELLDLL_DefView 的 WorkerW。
+fn desktop_host() -> HWND {
+    let progman = "Progman\0".encode_utf16().collect::<Vec<_>>();
+    // SAFETY: 类名以 NUL 结尾，FindWindowW 只在调用期间读取。
+    let host = unsafe { FindWindowW(progman.as_ptr(), ptr::null()) };
+    if !host.is_null() {
+        return host;
+    }
+    let mut ctx = FindWorkerCtx {
+        found: ptr::null_mut(),
+    };
+    // SAFETY: 回调只在本次调用期间借用 ctx。
+    unsafe {
+        EnumWindows(
+            Some(enum_find_worker),
+            &mut ctx as *mut FindWorkerCtx as LPARAM,
+        );
+    }
+    ctx.found
+}
+
+unsafe extern "system" fn enum_find_worker(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    // SAFETY: lParam 是调用方在栈上传入的上下文指针，回调期间有效。
+    let ctx = unsafe { &mut *(lparam as *mut FindWorkerCtx) };
+    let mut units = [0u16; 64];
+    // SAFETY: hwnd 有效，缓冲区容量与传入长度一致。
+    let len = unsafe { GetClassNameW(hwnd, units.as_mut_ptr(), units.len() as i32) } as usize;
+    if len == 0 || len >= units.len() || !eq_ascii(&units[..len], "WorkerW") {
+        return 1;
+    }
+    let class = "SHELLDLL_DefView\0".encode_utf16().collect::<Vec<_>>();
+    // SAFETY: 类名以 NUL 结尾，FindWindowExW 只在调用期间读取。
+    let view = unsafe { FindWindowExW(hwnd, ptr::null_mut(), class.as_ptr(), ptr::null()) };
+    if !view.is_null() {
+        ctx.found = hwnd;
+        return 0;
+    }
+    1
+}
+
+fn eq_ascii(units: &[u16], text: &str) -> bool {
+    units.len() == text.len() && units.iter().zip(text.encode_utf16()).all(|(a, b)| *a == b)
+}
+
+/// 把覆盖窗口重新插到桌面宿主之上。由事件钩子和手动「修复桌面层级」调用。
+pub fn reinsert(hwnd: HWND) {
+    if REPAIRING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let host = desktop_host();
+    log(&format!("reinsert hwnd={hwnd:?} host={host:?}"));
+    if !host.is_null() {
+        // SAFETY: hwnd 来自当前进程的有效窗口；只改 z-order，不激活、不移动、不缩放。
+        let ok = unsafe {
+            SetWindowPos(
+                hwnd,
+                host,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+            )
+        };
+        log(&format!("reinsert SetWindowPos={ok}"));
+    }
+    REPAIRING.store(false, Ordering::Release);
+}
+
+unsafe extern "system" fn cover_wndproc(
+    hwnd: HWND,
+    umsg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if umsg == WM_WINDOWPOSCHANGING && !REPAIRING.load(Ordering::Acquire) {
+        // SAFETY: WM_WINDOWPOSCHANGING 的 lParam 按 Win32 约定指向 WINDOWPOS。
+        let pos = unsafe { &mut *(lparam as *mut WINDOWPOS) };
+        let z_order_change = pos.flags & SWP_NOZORDER == 0;
+        if z_order_change {
+            let host = desktop_host();
+            if !host.is_null() && pos.hwndInsertAfter != host && pos.hwndInsertAfter != HWND_BOTTOM
+            {
+                pos.hwndInsertAfter = host;
+            }
+        }
+    }
+    let original = ORIGINAL_WNDPROC.load(Ordering::Acquire);
+    // SAFETY: original 来自安装时的 GetWindowLongPtrW，参数原样来自系统回调。
+    let original = unsafe { std::mem::transmute::<isize, WndProc>(original) };
+    unsafe { CallWindowProcW(Some(original), hwnd, umsg, wparam, lparam) }
+}
+
+unsafe extern "system" fn winevent_proc(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    _hwnd: HWND,
+    _object: i32,
+    _child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    NEEDS_REINSERT.store(true, Ordering::Release);
+}
+
+/// 后台等待窗口出现、安装子类，并监听前台/最小化事件做层级校正。
+pub fn attach_and_watch(stop: Arc<AtomicBool>) {
+    let hwnd = loop {
+        if stop.load(Ordering::Acquire) {
+            return;
+        }
+        if let Some(hwnd) = find_cover_window() {
+            break hwnd;
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+
+    // SAFETY: hwnd 是本进程有效窗口；替换前保存原过程，之后所有消息都转发给它。
+    let original = unsafe { GetWindowLongPtrW(hwnd, GWLP_WNDPROC) };
+    if original == 0 {
+        log(&format!("attach hwnd={hwnd:?} no original wndproc"));
+        return;
+    }
+    ORIGINAL_WNDPROC.store(original, Ordering::Release);
+    // SAFETY: 新过程是非捕获函数指针，原过程已保存；只改写 z-order 并转发。
+    let previous = unsafe {
+        SetWindowLongPtrW(hwnd, GWLP_WNDPROC, cover_wndproc as *const () as isize)
+    };
+    log(&format!("attach hwnd={hwnd:?} original={original} previous={previous}"));
+    if previous == 0 {
+        return;
+    }
+    reinsert(hwnd);
+
+    // SAFETY: 回调无捕获、只置原子位；OUTOFCONTEXT 回调发生在注册线程的消息队列。
+    let hook = unsafe {
+        SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_MINIMIZEEND,
+            ptr::null_mut(),
+            Some(winevent_proc),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        )
+    };
+    // 合并窗口事件，避免频繁 SetWindowPos。
+    let debounce = Duration::from_millis(40);
+    let mut pending = false;
+    let mut since = std::time::Instant::now();
+    while !stop.load(Ordering::Acquire) {
+        if NEEDS_REINSERT.swap(false, Ordering::AcqRel) {
+            pending = true;
+            since = std::time::Instant::now();
+        }
+        if pending && since.elapsed() >= debounce {
+            reinsert(hwnd);
+            pending = false;
+        }
+        // SAFETY: MSG 由系统填充，DispatchMessage 用同一条消息。
+        let mut msg: MSG = unsafe { std::mem::zeroed() };
+        // SAFETY: 本线程队列由本循环独占处理。
+        while unsafe { PeekMessageW(&mut msg, ptr::null_mut(), 0, 0, PM_REMOVE) } != 0 {
+            // SAFETY: msg 已由 PeekMessageW 填充。
+            unsafe {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    if !hook.is_null() {
+        // SAFETY: hook 由本线程注册且尚未解绑。
+        unsafe {
+            UnhookWinEvent(hook);
+        }
+    }
+}
