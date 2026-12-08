@@ -75,6 +75,41 @@ pub struct Settings {
     pub write: bool,
     /// 列表图标大小档位，默认「小」。
     pub icon_size: IconSize,
+    /// 桌面项排序依据，默认按名称。
+    pub sort: SortKey,
+    /// 排序方向，默认升序。
+    pub descending: bool,
+}
+
+/// 桌面项排序依据；文件夹始终排在文件前面。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SortKey {
+    #[default]
+    Name,
+    Size,
+    Kind,
+    Modified,
+}
+
+impl SortKey {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Name => "name",
+            Self::Size => "size",
+            Self::Kind => "type",
+            Self::Modified => "date",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "name" => Some(Self::Name),
+            "size" => Some(Self::Size),
+            "type" | "kind" => Some(Self::Kind),
+            "date" | "modified" => Some(Self::Modified),
+            _ => None,
+        }
+    }
 }
 
 impl Default for Settings {
@@ -83,6 +118,8 @@ impl Default for Settings {
             takeover: false,
             write: false,
             icon_size: IconSize::Small,
+            sort: SortKey::Name,
+            descending: false,
         }
     }
 }
@@ -117,6 +154,12 @@ impl Settings {
                             settings.icon_size = size;
                         }
                     }
+                    "sort" => {
+                        if let Some(sort) = SortKey::parse(value) {
+                            settings.sort = sort;
+                        }
+                    }
+                    "order" => settings.descending = value.eq_ignore_ascii_case("desc"),
                     _ => {}
                 }
             }
@@ -137,10 +180,12 @@ impl Settings {
         };
         std::fs::create_dir_all(&dir)?;
         let text = format!(
-            "takeover={}\nwrite={}\nicons={}\n",
+            "takeover={}\nwrite={}\nicons={}\nsort={}\norder={}\n",
             self.takeover,
             self.write,
-            self.icon_size.as_str()
+            self.icon_size.as_str(),
+            self.sort.as_str(),
+            if self.descending { "desc" } else { "asc" }
         );
         std::fs::write(dir.join("settings.txt"), text)
     }
@@ -189,5 +234,16 @@ mod tests {
         }
         assert_eq!(IconSize::parse("LARGE"), Some(IconSize::Large));
         assert_eq!(IconSize::parse("huge"), None);
+    }
+
+    #[test]
+    fn sort_keys_round_trip() {
+        for key in [SortKey::Name, SortKey::Size, SortKey::Kind, SortKey::Modified] {
+            assert_eq!(SortKey::parse(key.as_str()), Some(key));
+        }
+        assert_eq!(SortKey::parse("modified"), Some(SortKey::Modified));
+        assert_eq!(SortKey::parse("unknown"), None);
+        assert_eq!(Settings::default().sort, SortKey::Name);
+        assert!(!Settings::default().descending);
     }
 }

@@ -6,7 +6,7 @@
 
 #![allow(unsafe_code)]
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -18,7 +18,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::clipboard;
-use crate::settings::IconSize;
+use crate::settings::{IconSize, SortKey};
 use crate::shell_items::{self, NewDoc};
 
 /// 菜单里由本项目处理的命令。
@@ -29,15 +29,17 @@ pub enum Action {
     Rename,
     Copy,
     Cut,
+    Delete,
     Refresh,
     Repair,
     Quit,
     NewFolder,
     NewDocument(NewDoc),
-    Deleted(PathBuf),
     UndoDelete,
     RedoDelete,
     SetIconSize(IconSize),
+    SetSort(SortKey),
+    SetSortOrder(bool),
 }
 
 const CMD_REPAIR: usize = 0x8000;
@@ -56,6 +58,12 @@ const CMD_EMPTY_RECYCLE_BIN: usize = 0x8018;
 const CMD_SIZE_SMALL: usize = 0x8020;
 const CMD_SIZE_MEDIUM: usize = 0x8021;
 const CMD_SIZE_LARGE: usize = 0x8022;
+const CMD_SORT_NAME: usize = 0x8040;
+const CMD_SORT_SIZE: usize = 0x8041;
+const CMD_SORT_KIND: usize = 0x8042;
+const CMD_SORT_MODIFIED: usize = 0x8043;
+const CMD_SORT_ASC: usize = 0x8044;
+const CMD_SORT_DESC: usize = 0x8045;
 const CMD_NEW_FOLDER: usize = 0x8030;
 const CMD_NEW_TEXT: usize = 0x8031;
 const CMD_NEW_WORD: usize = 0x8032;
@@ -73,14 +81,26 @@ pub fn show(
     owner: HWND,
     writable: bool,
     icon_size: IconSize,
+    sort: SortKey,
+    descending: bool,
     can_undo: bool,
     can_redo: bool,
+    multi: bool,
     position: Option<(f32, f32)>,
 ) -> Action {
     if background {
-        show_background_menu(owner, writable, icon_size, can_undo, can_redo, position)
+        show_background_menu(
+            owner,
+            writable,
+            icon_size,
+            sort,
+            descending,
+            can_undo,
+            can_redo,
+            position,
+        )
     } else {
-        show_item_menu(path, owner, writable, position)
+        show_item_menu(path, owner, writable, multi, position)
     }
 }
 
@@ -88,6 +108,7 @@ fn show_item_menu(
     path: &Path,
     owner: HWND,
     writable: bool,
+    multi: bool,
     position: Option<(f32, f32)>,
 ) -> Action {
     // SAFETY: menu 由本函数创建并在返回前销毁。
@@ -100,14 +121,19 @@ fn show_item_menu(
     unsafe {
         let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN, w!("打开"));
         let _ = AppendMenuW(menu, MF_STRING, CMD_ITEM_LOCATION, w!("打开文件所在位置"));
-        let _ = AppendMenuW(menu, MF_STRING, CMD_ITEM_RUNAS, w!("以管理员身份运行"));
+        // 多选时不提供只作用于单项的管理员运行与重命名。
+        if !multi {
+            let _ = AppendMenuW(menu, MF_STRING, CMD_ITEM_RUNAS, w!("以管理员身份运行"));
+        }
         let _ = AppendMenuW(menu, MF_STRING, CMD_ITEM_COPY_PATH, w!("复制路径"));
         if writable {
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(menu, MF_STRING, CMD_ITEM_CUT, w!("剪切"));
             let _ = AppendMenuW(menu, MF_STRING, CMD_ITEM_COPY, w!("复制"));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            let _ = AppendMenuW(menu, MF_STRING, CMD_ITEM_RENAME, w!("重命名"));
+            if !multi {
+                let _ = AppendMenuW(menu, MF_STRING, CMD_ITEM_RENAME, w!("重命名"));
+            }
             let _ = AppendMenuW(menu, MF_STRING, CMD_ITEM_DELETE, w!("删除"));
         }
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
@@ -141,13 +167,7 @@ fn show_item_menu(
         CMD_ITEM_CUT => Action::Cut,
         CMD_ITEM_COPY => Action::Copy,
         CMD_ITEM_RENAME => Action::Rename,
-        CMD_ITEM_DELETE => {
-            if delete_to_recycle_bin(path, owner) {
-                Action::Deleted(path.to_path_buf())
-            } else {
-                Action::None
-            }
-        }
+        CMD_ITEM_DELETE => Action::Delete,
         CMD_ITEM_PROPERTIES => {
             shell_execute(owner, "properties", path, None);
             Action::None
@@ -161,6 +181,8 @@ fn show_background_menu(
     owner: HWND,
     writable: bool,
     icon_size: IconSize,
+    sort: SortKey,
+    descending: bool,
     can_undo: bool,
     can_redo: bool,
     position: Option<(f32, f32)>,
@@ -190,6 +212,7 @@ fn show_background_menu(
         let _ = AppendMenuW(menu, MF_STRING, CMD_PERSONALIZE, w!("个性化"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, MF_STRING, CMD_REFRESH, w!("刷新"));
+        append_sort_menu(menu, sort, descending);
         append_size_menu(menu, icon_size);
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, MF_STRING, CMD_REPAIR, w!("修复桌面层级"));
@@ -227,6 +250,12 @@ fn show_background_menu(
         CMD_SIZE_SMALL => Action::SetIconSize(IconSize::Small),
         CMD_SIZE_MEDIUM => Action::SetIconSize(IconSize::Medium),
         CMD_SIZE_LARGE => Action::SetIconSize(IconSize::Large),
+        CMD_SORT_NAME => Action::SetSort(SortKey::Name),
+        CMD_SORT_SIZE => Action::SetSort(SortKey::Size),
+        CMD_SORT_KIND => Action::SetSort(SortKey::Kind),
+        CMD_SORT_MODIFIED => Action::SetSort(SortKey::Modified),
+        CMD_SORT_ASC => Action::SetSortOrder(false),
+        CMD_SORT_DESC => Action::SetSortOrder(true),
         _ => Action::None,
     }
 }
@@ -271,6 +300,56 @@ fn append_size_menu(menu: windows::Win32::UI::WindowsAndMessaging::HMENU, curren
     // SAFETY: menu 与 sub 都有效；sub 交给父菜单管理生命周期。
     unsafe {
         let _ = AppendMenuW(menu, MF_POPUP | MF_STRING, sub.0 as usize, w!("图标大小"));
+    }
+}
+
+/// 追加「排序方式」子菜单：依据与升降序，当前项打勾。
+fn append_sort_menu(
+    menu: windows::Win32::UI::WindowsAndMessaging::HMENU,
+    sort: SortKey,
+    descending: bool,
+) {
+    // SAFETY: 子菜单句柄有效；父菜单销毁时会一并销毁子菜单。
+    let Some(sub) = (unsafe { CreatePopupMenu() }).ok() else {
+        return;
+    };
+    for (command, key, text) in [
+        (CMD_SORT_NAME, SortKey::Name, w!("名称")),
+        (CMD_SORT_SIZE, SortKey::Size, w!("大小")),
+        (CMD_SORT_KIND, SortKey::Kind, w!("类型")),
+        (CMD_SORT_MODIFIED, SortKey::Modified, w!("修改日期")),
+    ] {
+        let flags = if key == sort {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING
+        };
+        // SAFETY: 子菜单句柄有效，文案是静态 UTF-16。
+        unsafe {
+            let _ = AppendMenuW(sub, flags, command, text);
+        }
+    }
+    // SAFETY: 子菜单句柄有效。
+    unsafe {
+        let _ = AppendMenuW(sub, MF_SEPARATOR, 0, PCWSTR::null());
+    }
+    for (command, wanted, text) in [
+        (CMD_SORT_ASC, false, w!("升序")),
+        (CMD_SORT_DESC, true, w!("降序")),
+    ] {
+        let flags = if wanted == descending {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING
+        };
+        // SAFETY: 子菜单句柄有效，文案是静态 UTF-16。
+        unsafe {
+            let _ = AppendMenuW(sub, flags, command, text);
+        }
+    }
+    // SAFETY: menu 与 sub 都有效；sub 交给父菜单管理生命周期。
+    unsafe {
+        let _ = AppendMenuW(menu, MF_POPUP | MF_STRING, sub.0 as usize, w!("排序方式"));
     }
 }
 
@@ -329,17 +408,6 @@ fn shell_execute(owner: HWND, verb: &str, file: &Path, parameters: Option<&str>)
             SW_SHOWNORMAL,
         );
     }
-}
-
-fn delete_to_recycle_bin(path: &Path, owner: HWND) -> bool {
-    if !confirm(
-        owner,
-        w!("确定把选中项移到回收站吗？"),
-        w!("删除"),
-    ) {
-        return false;
-    }
-    shell_items::move_to_recycle_bin(path)
 }
 
 fn confirm(owner: HWND, text: PCWSTR, title: PCWSTR) -> bool {

@@ -32,6 +32,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     DI_NORMAL, DestroyIcon, DrawIconEx, HICON, SW_SHOWNORMAL,
 };
 
+use crate::settings::SortKey;
+
 #[derive(Debug, Clone)]
 pub struct ShellItem {
     pub name: String,
@@ -139,6 +141,48 @@ pub fn load(icon_size: u32) -> Vec<ShellItem> {
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
     items
+}
+
+/// 按指定依据排序；文件夹始终在前，同值时按名称不区分大小写。
+pub fn sort_items(items: &mut [ShellItem], key: SortKey, descending: bool) {
+    items.sort_by(|a, b| {
+        let folders = b.is_dir.cmp(&a.is_dir);
+        if folders != std::cmp::Ordering::Equal {
+            return folders;
+        }
+        let order = match key {
+            SortKey::Name => std::cmp::Ordering::Equal,
+            SortKey::Size => metadata_len(a).cmp(&metadata_len(b)),
+            SortKey::Kind => kind_of(a).cmp(&kind_of(b)),
+            SortKey::Modified => metadata_time(a).cmp(&metadata_time(b)),
+        };
+        let order = order.then_with(|| {
+            a.name
+                .to_lowercase()
+                .cmp(&b.name.to_lowercase())
+        });
+        if descending { order.reverse() } else { order }
+    });
+}
+
+fn metadata_len(item: &ShellItem) -> u64 {
+    std::fs::metadata(&item.path).map_or(0, |meta| meta.len())
+}
+
+fn metadata_time(item: &ShellItem) -> Option<std::time::SystemTime> {
+    std::fs::metadata(&item.path)
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+}
+
+fn kind_of(item: &ShellItem) -> String {
+    if item.is_dir {
+        return String::new();
+    }
+    item.path
+        .extension()
+        .map(|ext| ext.to_string_lossy().to_lowercase())
+        .unwrap_or_default()
 }
 
 /// 桌面视图会额外注入「此电脑 / 网络 / 回收站」；IShellFolder 枚举不到它们，按桌面图标设置补齐。
@@ -892,5 +936,36 @@ mod tests {
         assert!(target.join("a.txt").is_file());
         assert!(target.join("a (2).txt").is_file());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn item(name: &str, is_dir: bool) -> ShellItem {
+        ShellItem {
+            name: name.into(),
+            path: PathBuf::from(name),
+            is_dir,
+            icon: None,
+        }
+    }
+
+    #[test]
+    fn sort_keeps_folders_first_and_honours_direction() {
+        let mut items = vec![
+            item("b.txt", false),
+            item("Folder", true),
+            item("a.txt", false),
+            item("Zeta", true),
+        ];
+        sort_items(&mut items, SortKey::Name, false);
+        let names: Vec<&str> = items.iter().map(|item| item.name.as_str()).collect();
+        assert_eq!(names, ["Folder", "Zeta", "a.txt", "b.txt"]);
+
+        sort_items(&mut items, SortKey::Name, true);
+        let names: Vec<&str> = items.iter().map(|item| item.name.as_str()).collect();
+        // 降序只反转文件与文件、文件夹与文件夹之间的顺序，文件夹仍在最前。
+        assert_eq!(names, ["Zeta", "Folder", "b.txt", "a.txt"]);
+
+        sort_items(&mut items, SortKey::Kind, false);
+        let names: Vec<&str> = items.iter().map(|item| item.name.as_str()).collect();
+        assert_eq!(names, ["Folder", "Zeta", "a.txt", "b.txt"]);
     }
 }

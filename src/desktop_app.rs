@@ -103,8 +103,10 @@ pub struct DesktopApp {
     items: Vec<ShellItem>,
     tiles: Vec<layout::Tile>,
     selected: Option<usize>,
+    selection: Vec<usize>,
+    selection_anchor: Option<usize>,
     renaming: Option<(usize, String)>,
-    pending_click: Option<(f32, f32)>,
+    pending_click: Option<(f32, f32, bool, bool)>,
     pending_right_click: Option<(f32, f32)>,
     pending_keys: Vec<(Key, bool)>,
     pending_text: String,
@@ -121,9 +123,9 @@ pub struct DesktopApp {
     pending_rename_release: bool,
     rename_last_press: Option<(f32, f32, Instant)>,
     rename_blink: Arc<std::sync::atomic::AtomicU64>,
-    cut_path: Option<PathBuf>,
-    last_delete: Option<PathBuf>,
-    redo_delete: Option<PathBuf>,
+    cut_paths: Vec<PathBuf>,
+    last_delete: Vec<PathBuf>,
+    redo_delete: Vec<PathBuf>,
     pending_refresh: bool,
     pending_shift_delete: bool,
     pending_properties: bool,
@@ -153,6 +155,8 @@ impl DesktopApp {
             items: Vec::new(),
             tiles: Vec::new(),
             selected: None,
+            selection: Vec::new(),
+            selection_anchor: None,
             renaming: None,
             pending_click: None,
             pending_right_click: None,
@@ -171,9 +175,9 @@ impl DesktopApp {
             pending_rename_release: false,
             rename_last_press: None,
             rename_blink: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            cut_path: None,
-            last_delete: None,
-            redo_delete: None,
+            cut_paths: Vec::new(),
+            last_delete: Vec::new(),
+            redo_delete: Vec::new(),
             pending_refresh: false,
             pending_shift_delete: false,
             pending_properties: false,
@@ -219,7 +223,12 @@ impl DesktopApp {
 
     fn refresh(&mut self) {
         self.items = shell_items::load(self.settings.icon_size.icon_px());
-        self.selected = None;
+        shell_items::sort_items(
+            &mut self.items,
+            self.settings.sort,
+            self.settings.descending,
+        );
+        self.clear_selection();
         self.renaming = None;
         self.rename_dragging = false;
         self.rename_last_press = None;
@@ -227,8 +236,87 @@ impl DesktopApp {
         self.relayout();
     }
 
+    fn clear_selection(&mut self) {
+        self.selected = None;
+        self.selection.clear();
+        self.selection_anchor = None;
+    }
+
+    fn is_selected(&self, index: usize) -> bool {
+        self.selection.contains(&index)
+    }
+
+    fn select_only(&mut self, index: Option<usize>) {
+        self.selected = index;
+        self.selection.clear();
+        if let Some(index) = index {
+            self.selection.push(index);
+        }
+        self.selection_anchor = index;
+    }
+
+    fn toggle_selection(&mut self, index: usize) {
+        if let Some(position) = self.selection.iter().position(|item| *item == index) {
+            self.selection.remove(position);
+            if self.selected == Some(index) {
+                self.selected = self.selection.last().copied();
+            }
+        } else {
+            self.selection.push(index);
+            self.selection.sort_unstable();
+            self.selected = Some(index);
+        }
+        self.selection_anchor = Some(index);
+    }
+
+    fn select_range_to(&mut self, index: usize) {
+        if self.items.is_empty() {
+            return;
+        }
+        let anchor = self
+            .selection_anchor
+            .or(self.selected)
+            .unwrap_or(index)
+            .min(self.items.len() - 1);
+        let (from, to) = if anchor <= index {
+            (anchor, index)
+        } else {
+            (index, anchor)
+        };
+        self.selection = (from..=to.min(self.items.len() - 1)).collect();
+        self.selected = Some(index.min(self.items.len() - 1));
+    }
+
+    fn select_all(&mut self) {
+        if self.items.is_empty() {
+            return;
+        }
+        self.selection = (0..self.items.len()).collect();
+        if self.selected.is_none() {
+            self.selected = Some(0);
+        }
+        self.selection_anchor = Some(0);
+    }
+
+    fn selected_paths(&self) -> Vec<PathBuf> {
+        self.selection
+            .iter()
+            .filter_map(|index| self.items.get(*index))
+            .filter(|item| !item.path.to_string_lossy().starts_with("::"))
+            .map(|item| item.path.clone())
+            .collect()
+    }
+
+    fn move_cursor(&mut self, target: usize, shift: bool) {
+        if shift {
+            self.select_range_to(target);
+        } else {
+            self.select_only(Some(target));
+        }
+    }
+
     fn start_rename(&mut self) {
-        if !self.settings.write {
+        if !self.settings.write || self.selection.len() != 1 {
             return;
         }
         if let Some(index) = self.selected
@@ -411,16 +499,9 @@ impl DesktopApp {
     }
 
     fn copy_selected(&mut self, cut: bool) {
-        let Some(index) = self.selected else {
+        let paths = self.selected_paths();
+        if paths.is_empty() {
             action_log("copy_skip no_selection");
-            return;
-        };
-        let Some(item) = self.items.get(index) else {
-            action_log(&format!("copy_skip index={index} out_of_range"));
-            return;
-        };
-        if item.path.to_string_lossy().starts_with("::") {
-            action_log(&format!("copy_skip virtual index={index}"));
             return;
         }
         let mode = if cut {
@@ -428,14 +509,13 @@ impl DesktopApp {
         } else {
             clipboard::Mode::Copy
         };
-        let path = item.path.clone();
-        let written = clipboard::set_files(std::slice::from_ref(&path), mode);
+        let written = clipboard::set_files(&paths, mode);
         action_log(&format!(
-            "clipboard_set cut={cut} written={written} path={}",
-            path.display()
+            "clipboard_set cut={cut} written={written} count={}",
+            paths.len()
         ));
         if written {
-            self.cut_path = cut.then_some(path);
+            self.cut_paths = if cut { paths } else { Vec::new() };
         }
     }
 
@@ -457,7 +537,7 @@ impl DesktopApp {
             Ok(()) => {
                 action_log("paste_ok");
                 if remove {
-                    self.cut_path = None;
+                    self.cut_paths.clear();
                 }
                 self.refresh();
             }
@@ -476,25 +556,24 @@ impl DesktopApp {
             .max(1)
     }
 
-    fn delete_selected(&mut self, permanent: bool) {
-        let Some(index) = self.selected else {
-            return;
-        };
-        let Some(item) = self.items.get(index) else {
-            return;
-        };
-        if item.path.to_string_lossy().starts_with("::") {
+    fn delete_selection(&mut self, permanent: bool, confirm: bool) {
+        let paths = self.selected_paths();
+        if paths.is_empty() {
             return;
         }
-        let path = item.path.clone();
-        if permanent {
+        if confirm {
             let hwnd = cover::find_cover_window().unwrap_or(std::ptr::null_mut());
+            let text = if permanent {
+                windows::core::w!("确定永久删除选中项吗？此操作不可撤销。")
+            } else {
+                windows::core::w!("确定把选中项移到回收站吗？")
+            };
             // SAFETY: owner 是本进程窗口，文案是静态 UTF-16。
             let answer = unsafe {
                 windows::Win32::UI::WindowsAndMessaging::MessageBoxW(
                     Some(windows::Win32::Foundation::HWND(hwnd)),
-                    windows::core::w!("确定永久删除选中项吗？此操作不可撤销。"),
-                    windows::core::w!("永久删除"),
+                    text,
+                    windows::core::w!("删除"),
                     windows::Win32::UI::WindowsAndMessaging::MB_YESNO
                         | windows::Win32::UI::WindowsAndMessaging::MB_ICONWARNING,
                 )
@@ -502,53 +581,74 @@ impl DesktopApp {
             if answer != windows::Win32::UI::WindowsAndMessaging::IDYES {
                 return;
             }
-            match shell_items::delete_permanently(&path) {
-                Ok(()) => {
-                    action_log(&format!("delete_permanent_ok path={}", path.display()));
-                    self.last_delete = None;
-                    self.redo_delete = None;
+        }
+        let mut removed = Vec::new();
+        for path in paths {
+            if permanent {
+                match shell_items::delete_permanently(&path) {
+                    Ok(()) => {
+                        action_log(&format!("delete_permanent_ok path={}", path.display()));
+                        removed.push(path);
+                    }
+                    Err(error) => {
+                        action_log(&format!("delete_permanent_fail error={error}"));
+                    }
                 }
-                Err(error) => {
-                    action_log(&format!("delete_permanent_fail error={error}"));
-                }
+            } else if shell_items::move_to_recycle_bin(&path) {
+                action_log(&format!("delete_recycle_ok path={}", path.display()));
+                removed.push(path);
             }
-        } else if shell_items::move_to_recycle_bin(&path) {
-            action_log(&format!("delete_recycle_ok path={}", path.display()));
-            self.last_delete = Some(path);
-            self.redo_delete = None;
+        }
+        if permanent {
+            self.last_delete.clear();
+            self.redo_delete.clear();
+        } else if !removed.is_empty() {
+            self.last_delete = removed;
+            self.redo_delete.clear();
         }
         self.refresh();
     }
 
     fn undo_delete(&mut self) {
-        let Some(path) = self.last_delete.clone() else {
+        if self.last_delete.is_empty() {
             return;
-        };
-        match shell_items::restore_deleted(&path) {
-            Ok(true) => {
-                action_log(&format!("undo_delete_ok path={}", path.display()));
-                self.last_delete = None;
-                self.redo_delete = Some(path);
+        }
+        let paths = std::mem::take(&mut self.last_delete);
+        let mut restored = Vec::new();
+        for path in paths {
+            match shell_items::restore_deleted(&path) {
+                Ok(true) => {
+                    action_log(&format!("undo_delete_ok path={}", path.display()));
+                    restored.push(path);
+                }
+                Ok(false) => action_log(&format!("undo_delete_missing path={}", path.display())),
+                Err(error) => action_log(&format!("undo_delete_fail error={error}")),
             }
-            Ok(false) => action_log(&format!("undo_delete_missing path={}", path.display())),
-            Err(error) => action_log(&format!("undo_delete_fail error={error}")),
+        }
+        if !restored.is_empty() {
+            self.redo_delete = restored;
         }
         self.refresh();
     }
 
     fn redo_delete(&mut self) {
-        let Some(path) = self.redo_delete.clone() else {
-            return;
-        };
-        if !path.exists() {
-            action_log(&format!("redo_delete_missing path={}", path.display()));
-            self.redo_delete = None;
+        if self.redo_delete.is_empty() {
             return;
         }
-        if shell_items::move_to_recycle_bin(&path) {
-            action_log(&format!("redo_delete_ok path={}", path.display()));
-            self.last_delete = Some(path);
-            self.redo_delete = None;
+        let paths = std::mem::take(&mut self.redo_delete);
+        let mut redone = Vec::new();
+        for path in paths {
+            if !path.exists() {
+                action_log(&format!("redo_delete_missing path={}", path.display()));
+                continue;
+            }
+            if shell_items::move_to_recycle_bin(&path) {
+                action_log(&format!("redo_delete_ok path={}", path.display()));
+                redone.push(path);
+            }
+        }
+        if !redone.is_empty() {
+            self.last_delete = redone;
             self.refresh();
         }
     }
@@ -577,6 +677,30 @@ impl DesktopApp {
         }
         self.settings.icon_size = size;
         action_log(&format!("icon_size_set size={size:?}"));
+        if let Err(error) = self.settings.save() {
+            action_log(&format!("settings_save_fail error={error}"));
+        }
+        self.refresh();
+    }
+
+    fn apply_sort(&mut self, sort: crate::settings::SortKey) {
+        if self.settings.sort == sort {
+            return;
+        }
+        self.settings.sort = sort;
+        action_log(&format!("sort_set key={sort:?}"));
+        if let Err(error) = self.settings.save() {
+            action_log(&format!("settings_save_fail error={error}"));
+        }
+        self.refresh();
+    }
+
+    fn apply_sort_order(&mut self, descending: bool) {
+        if self.settings.descending == descending {
+            return;
+        }
+        self.settings.descending = descending;
+        action_log(&format!("sort_order_set descending={descending}"));
         if let Err(error) = self.settings.save() {
             action_log(&format!("settings_save_fail error={error}"));
         }
@@ -614,8 +738,11 @@ impl DesktopApp {
             windows::Win32::Foundation::HWND(hwnd),
             self.settings.write,
             self.settings.icon_size,
-            self.last_delete.is_some(),
-            self.redo_delete.is_some(),
+            self.settings.sort,
+            self.settings.descending,
+            !self.last_delete.is_empty(),
+            !self.redo_delete.is_empty(),
+            self.selection.len() > 1,
             position,
         );
         action_log(&format!("menu_action={action:?}"));
@@ -653,14 +780,12 @@ impl DesktopApp {
                     self.refresh();
                 }
             }
-            Action::Deleted(path) => {
-                self.last_delete = Some(path);
-                self.redo_delete = None;
-                self.refresh();
-            }
+            Action::Delete => self.delete_selection(false, true),
             Action::UndoDelete => self.undo_delete(),
             Action::RedoDelete => self.redo_delete(),
             Action::SetIconSize(size) => self.apply_icon_size(size),
+            Action::SetSort(sort) => self.apply_sort(sort),
+            Action::SetSortOrder(descending) => self.apply_sort_order(descending),
             Action::None => {}
         }
     }
@@ -712,7 +837,8 @@ impl DesktopApp {
             self.pending_rename_move = None;
         }
         self.pending_rename_release = false;
-        if let Some(point) = self.pending_click.take() {
+        if let Some((x, y, ctrl, shift)) = self.pending_click.take() {
+            let point = (x, y);
             if let Some(caret) = self.rename_caret_at(point) {
                 // 点在重命名框中：像原生输入框一样定位光标，不提交也不重选图标。
                 self.rename_caret = caret;
@@ -726,24 +852,42 @@ impl DesktopApp {
                     self.commit_rename();
                 }
                 let hit = layout::hit_test(&self.tiles, point);
-                let was_selected = hit.is_some() && self.selected == hit;
-                self.selected = hit;
                 // 点在图标上要让桌面拿到键盘，F2 / 方向键才可用。
                 self.want_focus |= hit.is_some();
                 let now = Instant::now();
-                let double = hit.is_some()
-                    && self.last_click.is_some_and(|(index, at)| {
-                        Some(index) == hit && now.duration_since(at) < DOUBLE_CLICK
-                    });
-                if double {
-                    self.open_selected();
+                if ctrl {
+                    match hit {
+                        Some(index) => self.toggle_selection(index),
+                        None => self.clear_selection(),
+                    }
+                    self.last_click = None;
+                } else if shift {
+                    if let Some(index) = hit {
+                        self.select_range_to(index);
+                    }
                     self.last_click = None;
                 } else {
-                    // 已选中项上再单击一次（慢双击）进入重命名。
-                    if was_selected && !was_renaming {
-                        self.start_rename();
+                    let was_selected = hit.is_some_and(|index| self.is_selected(index));
+                    let double = hit.is_some()
+                        && self.last_click.is_some_and(|(index, at)| {
+                            Some(index) == hit && now.duration_since(at) < DOUBLE_CLICK
+                        });
+                    if double {
+                        if let Some(index) = hit {
+                            // 与资源管理器一致：双击只打开被点的项，并收拢为单选。
+                            self.select_only(Some(index));
+                            self.open_item(index);
+                        }
+                        self.last_click = None;
+                    } else {
+                        // 已选中项上再单击一次（慢双击）进入重命名；多选时先收拢为单项。
+                        if was_selected && !was_renaming && self.selection.len() == 1 {
+                            self.start_rename();
+                        } else {
+                            self.select_only(hit);
+                        }
+                        self.last_click = hit.map(|index| (index, now));
                     }
-                    self.last_click = hit.map(|index| (index, now));
                 }
             }
         }
@@ -753,7 +897,13 @@ impl DesktopApp {
                 self.commit_rename();
             }
             let hit = layout::hit_test(&self.tiles, point);
-            self.selected = hit;
+            if let Some(index) = hit {
+                if !self.is_selected(index) {
+                    self.select_only(Some(index));
+                }
+            } else {
+                self.clear_selection();
+            }
             let Some(dir) = shell_items::desktop_dir() else {
                 return;
             };
@@ -814,7 +964,7 @@ impl DesktopApp {
             return;
         }
         if std::mem::take(&mut self.pending_shift_delete) {
-            self.delete_selected(true);
+            self.delete_selection(true, true);
             return;
         }
         if std::mem::take(&mut self.pending_properties) {
@@ -841,36 +991,40 @@ impl DesktopApp {
                         _ => Move::Down,
                     };
                     let current = self.selected.unwrap_or(0);
-                    self.selected = Some(layout::move_index(
+                    let target = layout::move_index(
                         current,
                         self.rows_per_column(),
                         self.items.len(),
                         move_key,
-                    ));
+                    );
+                    self.move_cursor(target, shift);
                 }
                 Key::Home => {
                     if !self.items.is_empty() {
-                        self.selected = Some(0);
+                        self.move_cursor(0, shift);
                     }
                 }
                 Key::End => {
                     if !self.items.is_empty() {
-                        self.selected = Some(self.items.len() - 1);
+                        let last = self.items.len() - 1;
+                        self.move_cursor(last, shift);
                     }
                 }
                 Key::PageUp => {
                     let rows = self.rows_per_column();
                     let current = self.selected.unwrap_or(0);
-                    self.selected = Some(current.saturating_sub(rows));
+                    self.move_cursor(current.saturating_sub(rows), shift);
                 }
                 Key::PageDown => {
                     if !self.items.is_empty() {
                         let rows = self.rows_per_column();
                         let current = self.selected.unwrap_or(0);
-                        self.selected = Some((current + rows).min(self.items.len() - 1));
+                        let target = (current + rows).min(self.items.len() - 1);
+                        self.move_cursor(target, shift);
                     }
                 }
-                Key::Delete => self.delete_selected(false),
+                Key::SelectAll => self.select_all(),
+                Key::Delete => self.delete_selection(false, false),
                 Key::Undo => self.undo_delete(),
                 Key::Redo => self.redo_delete(),
                 Key::F10 if shift => self.open_keyboard_menu(),
@@ -879,21 +1033,24 @@ impl DesktopApp {
                 Key::Cut => self.copy_selected(true),
                 Key::F2 => self.start_rename(),
                 Key::F5 => self.refresh(),
-                Key::Escape => self.selected = None,
+                Key::Escape => self.clear_selection(),
                 _ => {}
             }
         }
     }
 
-    fn open_selected(&self) {
-        let Some(index) = self.selected else {
-            return;
-        };
+    fn open_item(&self, index: usize) {
         let Some(item) = self.items.get(index) else {
             return;
         };
         let hwnd = cover::find_cover_window().unwrap_or(std::ptr::null_mut());
         shell_items::open(item, hwnd);
+    }
+
+    fn open_selected(&self) {
+        for index in &self.selection {
+            self.open_item(*index);
+        }
     }
 
     fn show_properties(&self) {
@@ -924,7 +1081,7 @@ impl App for DesktopApp {
                     // 按在重命名框里：交给 process_input 开始拖选。
                     self.pending_rename_press = Some(pointer);
                 } else {
-                    self.pending_click = Some(pointer);
+                    self.pending_click = Some((pointer.0, pointer.1, input.command, input.shift));
                 }
             }
         }
@@ -1068,14 +1225,14 @@ impl App for DesktopApp {
         let metrics = frame.metrics(font);
         self.rename_hit = None;
         for (tile, item) in self.tiles.iter().zip(self.items.iter()) {
-            if self.selected == Some(tile.index) {
+            if self.is_selected(tile.index) {
                 frame.rounded(
                     Rect::new(tile.x, tile.y, tile.width, tile.height),
                     3.0,
                     Color::hex(0x2563eb).alpha(0.35),
                 );
             }
-            let cut = self.cut_path.as_ref() == Some(&item.path);
+            let cut = self.cut_paths.iter().any(|path| path == &item.path);
             if let Some((width, height, rgba)) = &item.icon {
                 let icon_x = tile.x + 2.0;
                 let icon_y = tile.y + (tile.height - *height as f32) / 2.0;
@@ -1304,6 +1461,7 @@ mod tests {
             takeover: false,
             write: true,
             icon_size: crate::settings::IconSize::Large,
+            ..Settings::default()
         });
         app.window_size = (420.0, 300.0);
         app.items = vec![
@@ -1362,7 +1520,7 @@ mod tests {
     #[test]
     fn rename_starts_with_the_base_name_selected() {
         let mut app = app();
-        app.selected = Some(0);
+        app.select_only(Some(0));
         app.start_rename();
         assert_eq!(app.rename_selection(), (0, 4));
         assert_eq!(app.renaming.as_ref().unwrap().1, "test.txt");
@@ -1373,7 +1531,7 @@ mod tests {
         assert_eq!(app.rename_selection(), (3, 3));
 
         // 文件夹没有扩展名，整个名字默认选中。
-        app.selected = Some(1);
+        app.select_only(Some(1));
         app.start_rename();
         assert_eq!(app.rename_selection(), (0, "folder.name".chars().count()));
     }
@@ -1381,7 +1539,7 @@ mod tests {
     #[test]
     fn rename_edits_follow_the_caret_like_a_text_field() {
         let mut app = app();
-        app.selected = Some(0);
+        app.select_only(Some(0));
         app.start_rename();
         let (_, mut name) = app.renaming.take().unwrap();
 
@@ -1428,7 +1586,7 @@ mod tests {
     #[test]
     fn rename_draws_selection_and_blinking_caret() {
         let mut app = app();
-        app.selected = Some(0);
+        app.select_only(Some(0));
         app.start_rename();
         app.rename_epoch = Instant::now();
 
