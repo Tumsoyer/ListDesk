@@ -12,7 +12,8 @@ use windows::Win32::UI::Controls::IImageList;
 use windows::Win32::UI::Shell::Common::{ITEMIDLIST, STRRET};
 use windows::Win32::UI::Shell::{
     IShellFolder, SHCONTF_FOLDERS, SHCONTF_NONFOLDERS, SHGDN_FORPARSING, SHGDN_NORMAL,
-    SHGetDesktopFolder, SHGetImageList, SHIL_EXTRALARGE, SHIL_LARGE, SHIL_SMALL, StrRetToBufW,
+    SHGetDesktopFolder, SHGetImageList, SHIL_EXTRALARGE, SHIL_JUMBO, SHIL_LARGE, SHIL_SMALL,
+    StrRetToBufW,
 };
 use windows_sys::Win32::Foundation::{ERROR_SUCCESS, HANDLE, HWND};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -406,8 +407,11 @@ fn system_icon(index: i32, size: u32) -> Option<(u32, u32, Vec<u8>)> {
         SHIL_SMALL
     } else if size <= 32 {
         SHIL_LARGE
-    } else {
+    } else if size <= 48 {
         SHIL_EXTRALARGE
+    } else {
+        // 高 DPI 下 32 逻辑像素可能对应 64 物理像素以上；JUMBO 缩小后比 48 放大更清晰。
+        SHIL_JUMBO
     };
     // SAFETY: COM 已由 load 初始化；IImageList 与 HICON 用完即释放。
     unsafe {

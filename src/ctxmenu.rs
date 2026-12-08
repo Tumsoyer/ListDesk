@@ -363,8 +363,11 @@ fn track_menu(
         let _ = SetForegroundWindow(owner);
     }
     if let Some((x, y)) = position {
-        point.x = x as i32;
-        point.y = y as i32;
+        // 键盘菜单给的是 CPUI 逻辑坐标，原生菜单需要屏幕物理坐标。
+        let (x, y) =
+            crate::cover::logical_to_screen(owner.0 as windows_sys::Win32::Foundation::HWND, x, y);
+        point.x = x;
+        point.y = y;
     }
     // SAFETY: menu 有效；TPM_RETURNCMD 让返回值直接是命令号。
     let command = unsafe {

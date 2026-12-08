@@ -224,7 +224,12 @@ impl DesktopApp {
     }
 
     fn refresh(&mut self) {
-        self.items = shell_items::load(self.settings.icon_size.icon_px());
+        // 图标按物理像素取图，再画进逻辑尺寸的行里，高 DPI 下保持清晰。
+        let scale = cover::dpi_scale();
+        let icon_px = (self.settings.icon_size.icon_px() as f32 * scale)
+            .round()
+            .max(1.0) as u32;
+        self.items = shell_items::load(icon_px);
         shell_items::sort_items(
             &mut self.items,
             self.settings.sort,

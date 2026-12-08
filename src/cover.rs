@@ -13,9 +13,10 @@ use std::time::Duration;
 
 use windows_sys::core::BOOL;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
+use windows_sys::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
 use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
+use windows_sys::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EVENT_OBJECT_REORDER, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, GWLP_WNDPROC,
     GW_HWNDPREV, HWND_TOP, MSG, OBJID_WINDOW, PM_REMOVE, SWP_NOACTIVATE, SWP_NOMOVE,
@@ -54,7 +55,51 @@ static NEEDS_REINSERT: AtomicBool = AtomicBool::new(false);
 
 type WndProc = unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT;
 
+/// CPUI/winit 的坐标是逻辑像素，系统指标和鼠标位置是物理像素；两者按 DPI 换算。
+pub fn dpi_scale() -> f32 {
+    // SAFETY: 只读系统 DPI，无参数。
+    let dpi = unsafe { GetDpiForSystem() };
+    scale_of(dpi)
+}
+
+fn window_dpi_scale(hwnd: HWND) -> f32 {
+    // SAFETY: hwnd 是本进程窗口；DPI 只读。
+    let dpi = unsafe { GetDpiForWindow(hwnd) };
+    if dpi == 0 { dpi_scale() } else { scale_of(dpi) }
+}
+
+fn scale_of(dpi: u32) -> f32 {
+    if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 }
+}
+
+/// 物理像素尺寸换算成 CPUI 的逻辑尺寸；高缩放下窗口才不会超出屏幕。
+fn logical_size(physical: (i32, i32), dpi: u32) -> (f32, f32) {
+    let scale = scale_of(dpi);
+    (physical.0 as f32 / scale, physical.1 as f32 / scale)
+}
+
+/// 把窗口客户区的逻辑坐标换算成屏幕物理坐标，用于原生菜单与键盘菜单位置。
+pub fn logical_to_screen(hwnd: HWND, x: f32, y: f32) -> (i32, i32) {
+    let scale = if hwnd.is_null() {
+        dpi_scale()
+    } else {
+        window_dpi_scale(hwnd)
+    };
+    let mut point = POINT {
+        x: (x * scale).round() as i32,
+        y: (y * scale).round() as i32,
+    };
+    if !hwnd.is_null() {
+        // SAFETY: hwnd 有效，point 是本栈变量。
+        unsafe {
+            let _ = ClientToScreen(hwnd, &mut point);
+        }
+    }
+    (point.x, point.y)
+}
+
 /// 取鼠标在覆盖窗口客户区的位置；CPUI 在未跟踪到光标时回退到这里。
+/// 返回逻辑坐标，与 `ui.pointer()` 一致。
 pub fn cursor_position() -> Option<(f32, f32)> {
     let hwnd = find_cover_window()?;
     let mut point = POINT::default();
@@ -64,17 +109,22 @@ pub fn cursor_position() -> Option<(f32, f32)> {
             return None;
         }
     }
-    Some((point.x as f32, point.y as f32))
+    let scale = window_dpi_scale(hwnd);
+    Some((point.x as f32 / scale, point.y as f32 / scale))
 }
 
 /// 覆盖窗口的 CPUI 选项：铺满主屏但少一行，任务栏始终可见。
+/// CPUI 的尺寸与位置都是逻辑像素，系统指标是物理像素，必须先按 DPI 换算。
 pub fn options() -> cpui::Options {
     // SAFETY: 只读系统指标，无参数。
     let width = unsafe { GetSystemMetrics(SM_CXSCREEN) };
     // SAFETY: 只读系统指标，无参数。
     let height = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+    // SAFETY: 只读系统 DPI，无参数。
+    let dpi = unsafe { GetDpiForSystem() };
+    let (width, height) = logical_size((width, height), dpi);
     cpui::Options::new(COVER_TITLE)
-        .size(width as f32, (height - 1).max(1) as f32)
+        .size(width.ceil(), (height.ceil() - 1.0).max(1.0))
         .position(0, 0)
         .resizable(false)
         .decorations(false)
@@ -364,5 +414,20 @@ pub fn attach_and_watch(stop: Arc<AtomicBool>) {
         unsafe {
             UnhookWinEvent(reorder);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn physical_screen_converts_to_logical_size() {
+        assert_eq!(logical_size((3840, 2160), 192), (1920.0, 1080.0));
+        assert_eq!(logical_size((2560, 1440), 96), (2560.0, 1440.0));
+        assert_eq!(logical_size((1920, 1080), 192), (960.0, 540.0));
+        let (w, h) = logical_size((2560, 1440), 144);
+        assert!((w - 1706.6667).abs() < 0.01);
+        assert!((h - 960.0).abs() < 0.01);
     }
 }
