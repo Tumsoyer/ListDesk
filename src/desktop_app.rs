@@ -119,6 +119,7 @@ pub struct DesktopApp {
     pending_rename_press: Option<(f32, f32)>,
     pending_rename_move: Option<(f32, f32)>,
     pending_rename_release: bool,
+    rename_last_press: Option<(f32, f32, Instant)>,
     rename_blink: Arc<std::sync::atomic::AtomicU64>,
     cut_path: Option<PathBuf>,
     pending_menu: Option<(PathBuf, bool)>,
@@ -160,6 +161,7 @@ impl DesktopApp {
             pending_rename_press: None,
             pending_rename_move: None,
             pending_rename_release: false,
+            rename_last_press: None,
             rename_blink: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             cut_path: None,
             pending_menu: None,
@@ -182,13 +184,17 @@ impl DesktopApp {
         let (tiles, _) = layout::list_layout(
             &names,
             self.window_size,
-            16.0,
-            22.0,
-            2.0,
+            48.0,
+            56.0,
+            8.0,
             8.0,
             16.0,
-            110.0,
-            |name| name.chars().count() as f32 * 12.0,
+            170.0,
+            |name| {
+                name.chars()
+                    .map(|c| if c.is_ascii() { 8.0 } else { 15.0 })
+                    .sum()
+            },
         );
         self.tiles = tiles;
     }
@@ -198,6 +204,7 @@ impl DesktopApp {
         self.selected = None;
         self.renaming = None;
         self.rename_dragging = false;
+        self.rename_last_press = None;
         self.stop_blink();
         self.relayout();
     }
@@ -216,6 +223,7 @@ impl DesktopApp {
             self.rename_anchor = 0;
             self.rename_caret = caret;
             self.rename_dragging = false;
+            self.rename_last_press = None;
             self.rename_epoch = Instant::now();
             self.start_blink();
         }
@@ -224,6 +232,7 @@ impl DesktopApp {
     fn commit_rename(&mut self) {
         self.stop_blink();
         self.rename_dragging = false;
+        self.rename_last_press = None;
         let Some((index, name)) = self.renaming.take() else {
             return;
         };
@@ -473,10 +482,28 @@ impl DesktopApp {
         if let Some(point) = self.pending_rename_press.take()
             && let Some(caret) = self.rename_caret_at(point)
         {
-            // 按在输入框内：记下起点，随后按住拖动即可选择多个字符。
-            self.rename_anchor = caret;
-            self.rename_caret = caret;
-            self.rename_dragging = true;
+            let now = Instant::now();
+            let double = self.rename_last_press.is_some_and(|(x, y, at)| {
+                now.duration_since(at) < DOUBLE_CLICK
+                    && (point.0 - x).abs() <= 4.0
+                    && (point.1 - y).abs() <= 4.0
+            });
+            if double {
+                // 双击重命名框：选中整个主名，不含扩展名和点。
+                if let Some((index, name)) = self.renaming.clone() {
+                    let is_dir = self.items.get(index).is_some_and(|item| item.is_dir);
+                    self.rename_anchor = 0;
+                    self.rename_caret = rename_base_len(&name, is_dir);
+                }
+                self.rename_dragging = false;
+                self.rename_last_press = None;
+            } else {
+                // 记下起点，随后按住拖动即可选择多个字符。
+                self.rename_anchor = caret;
+                self.rename_caret = caret;
+                self.rename_dragging = true;
+                self.rename_last_press = Some((point.0, point.1, now));
+            }
             self.rename_epoch = Instant::now();
             self.want_focus = true;
             self.last_click = None;
@@ -561,6 +588,7 @@ impl DesktopApp {
                     Key::Escape => {
                         keep = false;
                         self.rename_dragging = false;
+                        self.rename_last_press = None;
                         self.stop_blink();
                         break;
                     }
@@ -729,14 +757,14 @@ impl App for DesktopApp {
                     .as_ref()
                     .and_then(|(_, offsets)| offsets.get(caret).copied())
                     .unwrap_or(caret as f32 * 8.0);
+                let (box_x, box_y) = self
+                    .rename_hit
+                    .as_ref()
+                    .map(|(rect, _)| (rect.x, rect.y))
+                    .unwrap_or((tile.x + 22.0, tile.y + 2.0));
                 ui.set_ime_caret(
                     &area,
-                    Rect::new(
-                        tile.x + 22.0 + 3.0 + offset,
-                        tile.y + (tile.height - 20.0) / 2.0 + 2.0,
-                        1.0,
-                        16.0,
-                    ),
+                    Rect::new(box_x + 3.0 + offset, box_y + 3.0, 1.0, 20.0),
                 );
             }
         });
@@ -753,7 +781,7 @@ impl App for DesktopApp {
             return;
         }
         let clip = rect;
-        let font = Font::ui(12.0);
+        let font = Font::ui(15.0);
         let metrics = frame.metrics(font);
         self.rename_hit = None;
         for (tile, item) in self.tiles.iter().zip(self.items.iter()) {
@@ -766,15 +794,16 @@ impl App for DesktopApp {
             }
             let cut = self.cut_path.as_ref() == Some(&item.path);
             if let Some((width, height, rgba)) = &item.icon {
+                let icon_x = tile.x + 4.0;
                 let icon_y = tile.y + (tile.height - *height as f32) / 2.0;
                 if cut {
                     let dimmed = dim_rgba(rgba);
-                    frame.pixels((tile.x, icon_y), *width, *height, &dimmed, clip);
+                    frame.pixels((icon_x, icon_y), *width, *height, &dimmed, clip);
                 } else {
-                    frame.pixels((tile.x, icon_y), *width, *height, rgba, clip);
+                    frame.pixels((icon_x, icon_y), *width, *height, rgba, clip);
                 }
             }
-            let text_x = tile.x + 22.0;
+            let text_x = tile.x + 58.0;
             let baseline =
                 tile.y + (tile.height - (metrics.ascent + metrics.descent)) / 2.0 + metrics.ascent;
             let ink = if item.is_dir {
@@ -783,18 +812,15 @@ impl App for DesktopApp {
                 Color::hex(0xffffff)
             };
             let ink = if cut { ink.alpha(0.4) } else { ink };
+            // 浅色壁纸上也要看得清：四周加一圈深色描边，再画主文字。
             let shadow = if cut {
                 Color::hex(0x000000).alpha(0.3)
             } else {
-                Color::hex(0x000000).alpha(0.8)
+                Color::hex(0x000000).alpha(0.85)
             };
-            frame.text(
-                font,
-                (text_x + 1.0, baseline + 1.0),
-                &item.name,
-                shadow,
-                clip,
-            );
+            for (dx, dy) in [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0), (1.0, 1.0)] {
+                frame.text(font, (text_x + dx, baseline + dy), &item.name, shadow, clip);
+            }
             frame.text(font, (text_x, baseline), &item.name, ink, clip);
             if self
                 .renaming
@@ -821,7 +847,7 @@ impl App for DesktopApp {
                     frame.measure(font, &self.preedit)
                 };
                 let box_width = (3.0 + name_width + preedit_width + 15.0).max(72.0);
-                let box_height = 20.0;
+                let box_height = 24.0;
                 let box_y = tile.y + (tile.height - box_height) / 2.0;
                 frame.rect(
                     Rect::new(text_x, box_y, box_width, box_height),
@@ -851,7 +877,7 @@ impl App for DesktopApp {
                             text_start + offsets[selected_from] + shift,
                             box_y + 2.0,
                             offsets[selected_to] - offsets[selected_from],
-                            17.0,
+                            20.0,
                         ),
                         border,
                     );
@@ -900,7 +926,7 @@ impl App for DesktopApp {
                     let scale = frame.scale();
                     let caret_left = ((preedit_x + preedit_width) * scale).round() / scale;
                     frame.rect(
-                        Rect::new(caret_left, box_y + 3.0, 1.0 / scale, 15.0),
+                        Rect::new(caret_left, box_y + 3.0, 1.0 / scale, 18.0),
                         Color::hex(0x111827),
                     );
                 }
@@ -1031,6 +1057,12 @@ mod tests {
         (y0 as usize..y1 as usize).any(|y| dark_near(target, x, y as f32))
     }
 
+    fn dark_count_column(target: &Offscreen, x: f32, y0: f32, y1: f32) -> usize {
+        (y0 as usize..y1 as usize)
+            .filter(|&y| dark_near(target, x, y as f32))
+            .count()
+    }
+
     fn count_color(target: &Offscreen, x0: f32, x1: f32, y0: f32, y1: f32, color: u32) -> usize {
         let mut count = 0;
         for y in y0 as usize..y1 as usize {
@@ -1132,18 +1164,20 @@ mod tests {
                 left,
                 left + offsets[4],
                 top,
-                box_rect.y + 19.0,
+                box_rect.y + 21.0,
                 0x2563eb
             ) > 20
         );
         assert!(dark_in_column(&target, caret_x, caret_top, caret_bottom));
-        assert_eq!(pixel(&target, box_x, top), 0xffffff);
+        assert_eq!(pixel(&target, box_x, box_rect.y + 1.5), 0xffffff);
+        let caret_on = dark_count_column(&target, caret_x, caret_top, caret_bottom);
 
-        // 半个周期后光标隐藏，选区仍在。
+        // 半个周期后光标隐藏，选区仍在；同一列暗像素应减少。
         app.rename_epoch = Instant::now() - std::time::Duration::from_millis(600);
         target.invalidate();
         ctx.frame(&mut target, &mut app);
-        assert!(!dark_in_column(&target, caret_x, caret_top, caret_bottom));
+        let caret_off = dark_count_column(&target, caret_x, caret_top, caret_bottom);
+        assert!(caret_on > caret_off);
         assert!(
             count_color(
                 &target,

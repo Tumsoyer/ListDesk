@@ -8,10 +8,11 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+use windows::Win32::UI::Controls::IImageList;
 use windows::Win32::UI::Shell::Common::{ITEMIDLIST, STRRET};
 use windows::Win32::UI::Shell::{
     IShellFolder, SHCONTF_FOLDERS, SHCONTF_NONFOLDERS, SHGDN_FORPARSING, SHGDN_NORMAL,
-    SHGetDesktopFolder, StrRetToBufW,
+    SHGetDesktopFolder, SHGetImageList, SHIL_EXTRALARGE, StrRetToBufW,
 };
 use windows_sys::Win32::Foundation::{ERROR_SUCCESS, HANDLE, HWND};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -22,11 +23,11 @@ use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows_sys::Win32::UI::Shell::{
     FOLDERID_Desktop, FOLDERID_PublicDesktop, SHFILEINFOW, SHGFI_DISPLAYNAME, SHGFI_ICON,
-    SHGFI_PIDL, SHGFI_SMALLICON, SHGetFileInfoW, SHGetKnownFolderPath, SHParseDisplayName,
-    ShellExecuteW,
+    SHGFI_LARGEICON, SHGFI_PIDL, SHGFI_SYSICONINDEX, SHGetFileInfoW, SHGetKnownFolderPath,
+    SHParseDisplayName, ShellExecuteW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DestroyIcon, DI_NORMAL, DrawIconEx, HICON, SW_SHOWNORMAL,
+    DI_NORMAL, DestroyIcon, DrawIconEx, HICON, SW_SHOWNORMAL,
 };
 
 #[derive(Debug, Clone)]
@@ -36,6 +37,9 @@ pub struct ShellItem {
     pub is_dir: bool,
     pub icon: Option<(u32, u32, Vec<u8>)>,
 }
+
+/// 与资源管理器桌面默认大图标一致的尺寸。
+const ICON_SIZE: u32 = 48;
 
 /// 当前用户与公共桌面的目录列表，用于文件监视。
 pub fn desktop_dirs() -> Vec<PathBuf> {
@@ -117,7 +121,8 @@ fn add_virtual_items(items: &mut Vec<ShellItem>) {
 }
 
 fn hidden_on_desktop(clsid: &str) -> bool {
-    const KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\HideDesktopIcons\\NewStartPanel";
+    const KEY: &str =
+        "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\HideDesktopIcons\\NewStartPanel";
     let key = wide(Path::new(KEY));
     let name = clsid.strip_prefix("::").unwrap_or(clsid);
     let value = wide(Path::new(name));
@@ -142,31 +147,30 @@ fn virtual_item(clsid: &str) -> Option<ShellItem> {
     let name = wide(Path::new(clsid));
     let mut pidl: *mut windows_sys::Win32::UI::Shell::Common::ITEMIDLIST = ptr::null_mut();
     // SAFETY: clsid 以 NUL 结尾；pidl 由 shell 分配，读完释放。
-    let hr = unsafe { SHParseDisplayName(name.as_ptr(), ptr::null_mut(), &mut pidl, 0, ptr::null_mut()) };
+    let hr = unsafe {
+        SHParseDisplayName(
+            name.as_ptr(),
+            ptr::null_mut(),
+            &mut pidl,
+            0,
+            ptr::null_mut(),
+        )
+    };
     if hr < 0 || pidl.is_null() {
         return None;
     }
     let mut info = SHFILEINFOW::default();
     // SAFETY: SHGFI_PIDL 时首个参数是 PIDL；info 是本栈结构。
-    let ok = unsafe {
+    let _ = unsafe {
         SHGetFileInfoW(
             pidl.cast::<u16>(),
             0,
             &mut info,
             std::mem::size_of::<SHFILEINFOW>() as u32,
-            SHGFI_ICON | SHGFI_SMALLICON | SHGFI_PIDL | SHGFI_DISPLAYNAME,
+            SHGFI_PIDL | SHGFI_DISPLAYNAME,
         )
     };
-    let icon = if ok != 0 && !info.hIcon.is_null() {
-        let icon = dib_from_icon(info.hIcon, 16);
-        // SAFETY: SHGetFileInfoW 返回的图标由调用方销毁。
-        unsafe {
-            DestroyIcon(info.hIcon);
-        }
-        icon
-    } else {
-        None
-    };
+    let icon = icon_rgba_pidl(pidl.cast(), ICON_SIZE);
     let len = info
         .szDisplayName
         .iter()
@@ -247,7 +251,7 @@ unsafe fn read_item(desktop: &IShellFolder, pidl: *mut ITEMIDLIST) -> Option<She
         name,
         path,
         is_dir,
-        icon: icon_rgba_pidl(pidl, 16),
+        icon: icon_rgba_pidl(pidl, ICON_SIZE),
     })
 }
 
@@ -292,7 +296,7 @@ fn load_folders() -> Vec<ShellItem> {
             seen.push(name.to_lowercase());
             items.push(ShellItem {
                 is_dir: file_type.is_dir(),
-                icon: icon_rgba(&path, 16),
+                icon: icon_rgba(&path, ICON_SIZE),
                 name,
                 path,
             });
@@ -310,18 +314,41 @@ fn wide(path: &Path) -> Vec<u16> {
     path.as_os_str().encode_wide().chain([0]).collect()
 }
 
-/// 用 SHGetFileInfoW 取图标，再画进 32 位 DIB 得到 RGBA 像素。
-fn icon_rgba(path: &Path, size: u32) -> Option<(u32, u32, Vec<u8>)> {
-    let name = wide(path);
+/// 从 shell 的超大图像列表取 48px 图标；失败时回退到 SHGFI_LARGEICON 再缩放。
+fn system_icon(index: i32, size: u32) -> Option<(u32, u32, Vec<u8>)> {
+    if index < 0 {
+        return None;
+    }
+    // SAFETY: COM 已由 load 初始化；IImageList 与 HICON 用完即释放。
+    unsafe {
+        let list: IImageList = SHGetImageList(SHIL_EXTRALARGE as i32).ok()?;
+        let icon = list.GetIcon(index, 1).ok()?;
+        let result = dib_from_icon(icon.0, size);
+        let _ = DestroyIcon(icon.0);
+        result
+    }
+}
+
+fn fallback_icon_rgba(
+    pidl: Option<*mut ITEMIDLIST>,
+    path: Option<&Path>,
+    size: u32,
+) -> Option<(u32, u32, Vec<u8>)> {
+    let name = path.map(wide);
     let mut info = SHFILEINFOW::default();
-    // SAFETY: name 以 NUL 结尾，info 是本栈上的有效结构。
+    let flags = SHGFI_ICON | SHGFI_LARGEICON | if pidl.is_some() { SHGFI_PIDL } else { 0 };
+    let first = match pidl {
+        Some(pidl) => pidl.cast::<u16>(),
+        None => name.as_ref().map_or(ptr::null(), |name| name.as_ptr()),
+    };
+    // SAFETY: 首个参数是按 flags 传入的有效路径或 PIDL；info 是本栈结构。
     let ok = unsafe {
         SHGetFileInfoW(
-            name.as_ptr(),
+            first,
             0,
             &mut info,
             std::mem::size_of::<SHFILEINFOW>() as u32,
-            SHGFI_ICON | SHGFI_SMALLICON,
+            flags,
         )
     };
     if ok == 0 || info.hIcon.is_null() {
@@ -333,6 +360,28 @@ fn icon_rgba(path: &Path, size: u32) -> Option<(u32, u32, Vec<u8>)> {
         DestroyIcon(info.hIcon);
     }
     result
+}
+
+/// 用 SHGetFileInfoW 取系统图标索引，再画进 32 位 DIB 得到 RGBA 像素。
+fn icon_rgba(path: &Path, size: u32) -> Option<(u32, u32, Vec<u8>)> {
+    let name = wide(path);
+    let mut info = SHFILEINFOW::default();
+    // SAFETY: name 以 NUL 结尾，info 是本栈上的有效结构。
+    let ok = unsafe {
+        SHGetFileInfoW(
+            name.as_ptr(),
+            0,
+            &mut info,
+            std::mem::size_of::<SHFILEINFOW>() as u32,
+            SHGFI_SYSICONINDEX,
+        )
+    };
+    if ok != 0
+        && let Some(icon) = system_icon(info.iIcon, size)
+    {
+        return Some(icon);
+    }
+    fallback_icon_rgba(None, Some(path), size)
 }
 
 fn icon_rgba_pidl(pidl: *mut ITEMIDLIST, size: u32) -> Option<(u32, u32, Vec<u8>)> {
@@ -344,18 +393,15 @@ fn icon_rgba_pidl(pidl: *mut ITEMIDLIST, size: u32) -> Option<(u32, u32, Vec<u8>
             0,
             &mut info,
             std::mem::size_of::<SHFILEINFOW>() as u32,
-            SHGFI_ICON | SHGFI_SMALLICON | SHGFI_PIDL,
+            SHGFI_SYSICONINDEX | SHGFI_PIDL,
         )
     };
-    if ok == 0 || info.hIcon.is_null() {
-        return None;
+    if ok != 0
+        && let Some(icon) = system_icon(info.iIcon, size)
+    {
+        return Some(icon);
     }
-    let result = dib_from_icon(info.hIcon, size);
-    // SAFETY: SHGetFileInfoW 返回的图标由调用方销毁。
-    unsafe {
-        DestroyIcon(info.hIcon);
-    }
-    result
+    fallback_icon_rgba(Some(pidl), None, size)
 }
 
 fn dib_from_icon(icon: HICON, size: u32) -> Option<(u32, u32, Vec<u8>)> {
@@ -367,7 +413,8 @@ fn dib_from_icon(icon: HICON, size: u32) -> Option<(u32, u32, Vec<u8>)> {
     // SAFETY: screen 是当前有效 DC。
     let dc = unsafe { CreateCompatibleDC(screen) };
     let mut bitmap_info = BITMAPINFO::default();
-    bitmap_info.bmiHeader.biSize = std::mem::size_of::<windows_sys::Win32::Graphics::Gdi::BITMAPINFOHEADER>() as u32;
+    bitmap_info.bmiHeader.biSize =
+        std::mem::size_of::<windows_sys::Win32::Graphics::Gdi::BITMAPINFOHEADER>() as u32;
     bitmap_info.bmiHeader.biWidth = size as i32;
     bitmap_info.bmiHeader.biHeight = size as i32;
     bitmap_info.bmiHeader.biPlanes = 1;
@@ -376,7 +423,14 @@ fn dib_from_icon(icon: HICON, size: u32) -> Option<(u32, u32, Vec<u8>)> {
     let mut bits: *mut c_void = ptr::null_mut();
     // SAFETY: bitmap_info 与 bits 都是本栈变量，dc 有效。
     let bitmap = unsafe {
-        CreateDIBSection(dc, &bitmap_info, DIB_RGB_COLORS, &mut bits, ptr::null_mut(), 0)
+        CreateDIBSection(
+            dc,
+            &bitmap_info,
+            DIB_RGB_COLORS,
+            &mut bits,
+            ptr::null_mut(),
+            0,
+        )
     };
     if bitmap.is_null() || bits.is_null() {
         // SAFETY: dc 有效，bitmap 可能为空，DeleteObject 接受空句柄。
@@ -389,7 +443,17 @@ fn dib_from_icon(icon: HICON, size: u32) -> Option<(u32, u32, Vec<u8>)> {
     // SAFETY: bitmap 已选入 dc，icon 有效。
     unsafe {
         let old = windows_sys::Win32::Graphics::Gdi::SelectObject(dc, bitmap);
-        DrawIconEx(dc, 0, 0, icon, size as i32, size as i32, 0, ptr::null_mut(), DI_NORMAL);
+        DrawIconEx(
+            dc,
+            0,
+            0,
+            icon,
+            size as i32,
+            size as i32,
+            0,
+            ptr::null_mut(),
+            DI_NORMAL,
+        );
         let len = (size as usize) * (size as usize) * 4;
         let bgra = std::slice::from_raw_parts(bits.cast::<u8>(), len);
         let mut rgba = Vec::with_capacity(len);
@@ -460,7 +524,9 @@ fn unique_path(path: &Path) -> PathBuf {
         return path.to_path_buf();
     }
     let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-    let extension = path.extension().map(|ext| ext.to_string_lossy().into_owned());
+    let extension = path
+        .extension()
+        .map(|ext| ext.to_string_lossy().into_owned());
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     for number in 2..1000 {
         let name = match &extension {
@@ -540,9 +606,8 @@ fn remove_any(path: &Path) -> std::io::Result<()> {
 /// 重命名一项。写开关由调用方检查；新名字没带扩展名时保留原扩展名，
 /// 这样重命名快捷方式不会把 `.lnk` 丢掉。
 pub fn rename(item: &ShellItem, new_name: &str) -> std::io::Result<()> {
-    let target = renamed_path(&item.path, new_name).ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, "桌面项没有父目录")
-    })?;
+    let target = renamed_path(&item.path, new_name)
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "桌面项没有父目录"))?;
     std::fs::rename(&item.path, target)
 }
 
