@@ -1,25 +1,27 @@
-//! 原生 Shell 右键菜单：IContextMenu + TrackPopupMenu。
+//! 右键菜单：桌面项用轻量自绘菜单，桌面背景用原生 Shell 菜单。
 //!
-//! CPUI 的 ContextMenu 是自绘菜单，不能替代 Shell 的「新建 / 打开方式 / 属性」。
-//! 这里对桌面项取其 IContextMenu，对桌面背景取文件夹视图的 IContextMenu，
-//! 再把菜单消息转给 IContextMenu2/3，子菜单才能正常展开。
+//! 桌面项如果走 IContextMenu，Shell 会把「重命名」交给不存在的视图，
+//! 而且加载第三方 Shell 扩展会让菜单出现明显的忙光标。这里只保留能可靠执行的命令。
 
 #![allow(unsafe_code)]
 
 use std::cell::RefCell;
+use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 
-use windows::core::{w, Interface, PCSTR, PCWSTR};
+use windows::core::{w, HSTRING, Interface, PCSTR, PCWSTR};
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::UI::Shell::{
-    BHID_SFUIObject, CMF_CANRENAME, CMF_EXPLORE, CMF_NORMAL, CMINVOKECOMMANDINFO, IContextMenu,
-    IContextMenu2, IContextMenu3, IShellItem, SHCreateItemFromParsingName, SHGetDesktopFolder,
+    CMF_EXPLORE, CMF_NORMAL, CMINVOKECOMMANDINFO, FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION,
+    IContextMenu, IContextMenu2, IContextMenu3, SHFileOperationW, SHFILEOPSTRUCTW, SHGetDesktopFolder,
+    ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, MF_SEPARATOR, MF_STRING, PostMessageW,
-    SetForegroundWindow, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_DRAWITEM,
-    WM_INITMENUPOPUP, WM_MEASUREITEM, WM_NULL,
+    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, IDYES, MB_ICONQUESTION, MB_YESNO,
+    MF_SEPARATOR, MF_STRING, MessageBoxW, PostMessageW, SW_SHOWNORMAL, SetForegroundWindow,
+    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_DRAWITEM, WM_INITMENUPOPUP,
+    WM_MEASUREITEM, WM_NULL,
 };
 
 /// 菜单里由本项目处理的命令。
@@ -27,6 +29,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 pub enum Action {
     None,
     Open,
+    Rename,
+    Copy,
+    Cut,
     Refresh,
     Repair,
     Quit,
@@ -38,6 +43,13 @@ const CMD_REPAIR: usize = 0x8000;
 const CMD_QUIT: usize = 0x8001;
 const CMD_REFRESH: usize = 0x8002;
 const CMD_OPEN: usize = 0x8003;
+const CMD_ITEM_LOCATION: usize = 0x8010;
+const CMD_ITEM_RUNAS: usize = 0x8011;
+const CMD_ITEM_CUT: usize = 0x8012;
+const CMD_ITEM_COPY: usize = 0x8013;
+const CMD_ITEM_RENAME: usize = 0x8014;
+const CMD_ITEM_DELETE: usize = 0x8015;
+const CMD_ITEM_PROPERTIES: usize = 0x8016;
 
 thread_local! {
     static MENU2: RefCell<Option<IContextMenu2>> = const { RefCell::new(None) };
@@ -67,18 +79,16 @@ pub fn handle_menu_message(umsg: u32, wparam: usize, lparam: isize) -> Option<is
     None
 }
 
-/// 显示桌面项或桌面背景的原生菜单。`path` 是项路径；`background` 为 true 时按文件夹背景处理。
-pub fn show(path: &Path, background: bool, owner: HWND) -> Action {
+/// 显示桌面项或桌面背景的菜单。`path` 是项路径；`background` 为 true 时按文件夹背景处理。
+pub fn show(path: &Path, background: bool, owner: HWND, writable: bool) -> Action {
+    if !background {
+        return show_item_menu(path, owner, writable);
+    }
     // SAFETY: 在 UI 线程初始化 COM；已经初始化时返回 S_FALSE，同样需要配对反初始化。
     let initialized = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
-    let context = if background {
-        desktop_context(owner)
-    } else {
-        item_context(path)
-    };
-    let action = match context {
-        Some(context) => show_shell_menu(&context, background, owner),
-        None => show_fallback(background, owner),
+    let action = match desktop_context(owner) {
+        Some(context) => show_shell_menu(&context, owner),
+        None => show_fallback(owner),
     };
     if initialized {
         // SAFETY: 与上面的 CoInitializeEx 一一配对。
@@ -89,13 +99,120 @@ pub fn show(path: &Path, background: bool, owner: HWND) -> Action {
     action
 }
 
-fn item_context(path: &Path) -> Option<IContextMenu> {
-    let path = windows::core::HSTRING::from(path.to_string_lossy().as_ref());
-    // SAFETY: 路径是有效 Unicode 字符串；返回的接口由 Rust 包装管理引用计数。
+fn show_item_menu(path: &Path, owner: HWND, writable: bool) -> Action {
+    // SAFETY: menu 由本函数创建并在返回前销毁。
+    let menu = unsafe { CreatePopupMenu() }.ok();
+    let Some(menu) = menu else {
+        return Action::None;
+    };
+    // SAFETY: 菜单句柄有效，文案是静态 UTF-16。
     unsafe {
-        let item: IShellItem = SHCreateItemFromParsingName(&path, None).ok()?;
-        item.BindToHandler::<_, IContextMenu>(None, &BHID_SFUIObject)
-            .ok()
+        let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN, w!("打开"));
+        let _ = AppendMenuW(menu, MF_STRING, CMD_ITEM_LOCATION, w!("打开文件所在位置"));
+        let _ = AppendMenuW(menu, MF_STRING, CMD_ITEM_RUNAS, w!("以管理员身份运行"));
+        if writable {
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            let _ = AppendMenuW(menu, MF_STRING, CMD_ITEM_CUT, w!("剪切"));
+            let _ = AppendMenuW(menu, MF_STRING, CMD_ITEM_COPY, w!("复制"));
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            let _ = AppendMenuW(menu, MF_STRING, CMD_ITEM_RENAME, w!("重命名"));
+            let _ = AppendMenuW(menu, MF_STRING, CMD_ITEM_DELETE, w!("删除"));
+        }
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(menu, MF_STRING, CMD_ITEM_PROPERTIES, w!("属性"));
+    }
+    let mut point = windows::Win32::Foundation::POINT::default();
+    // SAFETY: point 是本栈变量，owner 是本进程窗口。
+    unsafe {
+        let _ = GetCursorPos(&mut point);
+        let _ = SetForegroundWindow(owner);
+    }
+    // SAFETY: menu 有效；TPM_RETURNCMD 让返回值直接是命令号。
+    let command = unsafe {
+        TrackPopupMenu(
+            menu,
+            TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
+            point.x,
+            point.y,
+            None,
+            owner,
+            None,
+        )
+    }
+    .0 as usize;
+    // SAFETY: menu 由本函数创建，使用完毕销毁。
+    unsafe {
+        let _ = DestroyMenu(menu);
+        let _ = PostMessageW(Some(owner), WM_NULL, WPARAM(0), LPARAM(0));
+    }
+    match command {
+        CMD_OPEN => Action::Open,
+        CMD_ITEM_LOCATION => {
+            let argument = format!("/select,\"{}\"", path.display());
+            shell_execute(owner, "open", Path::new("explorer.exe"), Some(&argument));
+            Action::None
+        }
+        CMD_ITEM_RUNAS => {
+            shell_execute(owner, "runas", path, None);
+            Action::None
+        }
+        CMD_ITEM_CUT => Action::Cut,
+        CMD_ITEM_COPY => Action::Copy,
+        CMD_ITEM_RENAME => Action::Rename,
+        CMD_ITEM_DELETE => {
+            delete_to_recycle_bin(path, owner);
+            Action::Refresh
+        }
+        CMD_ITEM_PROPERTIES => {
+            shell_execute(owner, "properties", path, None);
+            Action::None
+        }
+        _ => Action::None,
+    }
+}
+
+fn shell_execute(owner: HWND, verb: &str, file: &Path, parameters: Option<&str>) {
+    let verb = HSTRING::from(verb);
+    let file = HSTRING::from(file.to_string_lossy().as_ref());
+    let parameters = parameters.map(HSTRING::from);
+    // SAFETY: 所有字符串在调用期间有效，owner 是本进程窗口。
+    unsafe {
+        ShellExecuteW(
+            Some(owner),
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(file.as_ptr()),
+            parameters
+                .as_ref()
+                .map_or(PCWSTR::null(), |value| PCWSTR(value.as_ptr())),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
+fn delete_to_recycle_bin(path: &Path, owner: HWND) {
+    // SAFETY: owner 是本进程窗口，文案是静态 UTF-16。
+    let answer = unsafe {
+        MessageBoxW(
+            Some(owner),
+            w!("确定把选中项移到回收站吗？"),
+            w!("删除"),
+            MB_YESNO | MB_ICONQUESTION,
+        )
+    };
+    if answer != IDYES {
+        return;
+    }
+    let mut from: Vec<u16> = path.as_os_str().encode_wide().chain([0, 0]).collect();
+    // SAFETY: from 以双 NUL 结尾；操作结构在调用期间有效。
+    let mut operation: SHFILEOPSTRUCTW = unsafe { std::mem::zeroed() };
+    operation.hwnd = owner;
+    operation.wFunc = FO_DELETE;
+    operation.pFrom = PCWSTR(from.as_ptr());
+    operation.fFlags = (FOF_ALLOWUNDO.0 | FOF_NOCONFIRMATION.0) as u16;
+    // SAFETY: 路径与结构都有效，删除失败由系统自行提示。
+    unsafe {
+        SHFileOperationW(&mut operation);
     }
 }
 
@@ -109,16 +226,16 @@ fn desktop_context(owner: HWND) -> Option<IContextMenu> {
     }
 }
 
-fn show_shell_menu(context: &IContextMenu, background: bool, owner: HWND) -> Action {
+fn show_shell_menu(context: &IContextMenu, owner: HWND) -> Action {
     // SAFETY: menu 由本函数创建并在返回前销毁。
     let menu = unsafe { CreatePopupMenu() }.ok();
     let Some(menu) = menu else {
-        return show_fallback(background, owner);
+        return show_fallback(owner);
     };
     // SAFETY: 菜单句柄有效；命令号范围保留给 Shell，项目命令放在范围之外。
     let added = unsafe {
         context
-            .QueryContextMenu(menu, 0, CMD_FIRST, CMD_LAST, CMF_NORMAL | CMF_EXPLORE | CMF_CANRENAME)
+            .QueryContextMenu(menu, 0, CMD_FIRST, CMD_LAST, CMF_NORMAL | CMF_EXPLORE)
             .is_ok()
     };
     if !added {
@@ -126,16 +243,14 @@ fn show_shell_menu(context: &IContextMenu, background: bool, owner: HWND) -> Act
         unsafe {
             let _ = DestroyMenu(menu);
         }
-        return show_fallback(background, owner);
+        return show_fallback(owner);
     }
-    if background {
-        // SAFETY: 菜单句柄有效，文案是静态 UTF-16。
-        unsafe {
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            let _ = AppendMenuW(menu, MF_STRING, CMD_REFRESH, w!("刷新"));
-            let _ = AppendMenuW(menu, MF_STRING, CMD_REPAIR, w!("修复桌面层级"));
-            let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT, w!("退出"));
-        }
+    // SAFETY: 菜单句柄有效，文案是静态 UTF-16。
+    unsafe {
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(menu, MF_STRING, CMD_REFRESH, w!("刷新"));
+        let _ = AppendMenuW(menu, MF_STRING, CMD_REPAIR, w!("修复桌面层级"));
+        let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT, w!("退出"));
     }
     let action = track_menu(menu, context, owner);
     // SAFETY: menu 由本函数创建，使用完毕销毁。
@@ -209,7 +324,7 @@ fn invoke(context: &IContextMenu, offset: usize, owner: HWND) {
 }
 
 /// Shell 菜单取不到时的最小回退：至少让界面能刷新、修复与退出。
-fn show_fallback(background: bool, owner: HWND) -> Action {
+fn show_fallback(owner: HWND) -> Action {
     // SAFETY: menu 由本函数创建并在返回前销毁。
     let menu = unsafe { CreatePopupMenu() }.ok();
     let Some(menu) = menu else {
@@ -217,13 +332,9 @@ fn show_fallback(background: bool, owner: HWND) -> Action {
     };
     // SAFETY: 菜单句柄有效，文案是静态 UTF-16。
     unsafe {
-        if background {
-            let _ = AppendMenuW(menu, MF_STRING, CMD_REFRESH, w!("刷新"));
-            let _ = AppendMenuW(menu, MF_STRING, CMD_REPAIR, w!("修复桌面层级"));
-            let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT, w!("退出"));
-        } else {
-            let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN, w!("打开"));
-        }
+        let _ = AppendMenuW(menu, MF_STRING, CMD_REFRESH, w!("刷新"));
+        let _ = AppendMenuW(menu, MF_STRING, CMD_REPAIR, w!("修复桌面层级"));
+        let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT, w!("退出"));
     }
     let mut point = windows::Win32::Foundation::POINT::default();
     // SAFETY: point 是本栈变量，owner 是本进程窗口。

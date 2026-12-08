@@ -22,6 +22,19 @@ use crate::wallpaper;
 const DOUBLE_CLICK: std::time::Duration = std::time::Duration::from_millis(500);
 const RENAME_TAG: u32 = 1;
 
+/// 轻量动作日志，便于在真机上定位键盘与剪贴板链路问题；只记动作，不记输入文本。
+fn action_log(message: &str) {
+    use std::io::Write;
+    let path = std::env::temp_dir().join("cpui-desktop-actions.log");
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(file, "{message}");
+    }
+}
+
 pub struct DesktopApp {
     started: bool,
     stop: Arc<AtomicBool>,
@@ -36,6 +49,8 @@ pub struct DesktopApp {
     pending_text: String,
     pending_drops: Vec<PathBuf>,
     pending_paste: bool,
+    preedit: String,
+    rename_select_all: bool,
     last_click: Option<(usize, Instant)>,
     settings: Settings,
     watch: Vec<folderwatch::Watch>,
@@ -65,6 +80,8 @@ impl DesktopApp {
             pending_text: String::new(),
             pending_drops: Vec::new(),
             pending_paste: false,
+            preedit: String::new(),
+            rename_select_all: false,
             last_click: None,
             settings,
             watch: Vec::new(),
@@ -102,15 +119,34 @@ impl DesktopApp {
         self.relayout();
     }
 
+    fn start_rename(&mut self) {
+        if !self.settings.write {
+            return;
+        }
+        if let Some(index) = self.selected
+            && let Some(item) = self.items.get(index)
+        {
+            action_log(&format!("rename_start index={index} name={}", item.name));
+            self.renaming = Some((index, item.name.clone()));
+            // 与资源管理器一致：首次输入直接替换旧名字。
+            self.rename_select_all = true;
+        }
+    }
+
     fn commit_rename(&mut self) {
+        self.rename_select_all = false;
         let Some((index, name)) = self.renaming.take() else {
             return;
         };
         if !self.settings.write || name.trim().is_empty() {
+            action_log("rename_cancel empty_or_readonly");
             return;
         }
         if let Some(item) = self.items.get(index) {
-            let _ = shell_items::rename(item, name.trim());
+            match shell_items::rename(item, name.trim()) {
+                Ok(()) => action_log(&format!("rename_ok name={}", name.trim())),
+                Err(error) => action_log(&format!("rename_fail name={} error={error}", name.trim())),
+            }
         }
         self.refresh();
     }
@@ -127,12 +163,15 @@ impl DesktopApp {
 
     fn copy_selected(&self, cut: bool) {
         let Some(index) = self.selected else {
+            action_log("copy_skip no_selection");
             return;
         };
         let Some(item) = self.items.get(index) else {
+            action_log(&format!("copy_skip index={index} out_of_range"));
             return;
         };
         if item.path.to_string_lossy().starts_with("::") {
+            action_log(&format!("copy_skip virtual index={index}"));
             return;
         }
         let mode = if cut {
@@ -140,19 +179,33 @@ impl DesktopApp {
         } else {
             clipboard::Mode::Copy
         };
-        clipboard::set_files(std::slice::from_ref(&item.path), mode);
+        let written = clipboard::set_files(std::slice::from_ref(&item.path), mode);
+        action_log(&format!(
+            "clipboard_set cut={cut} written={written} path={}",
+            item.path.display()
+        ));
     }
 
     fn paste(&mut self) {
         if !self.settings.write {
+            action_log("paste_skip readonly");
             return;
         }
         let Some(files) = clipboard::files() else {
+            action_log("paste_skip empty_clipboard");
             return;
         };
         let remove = files.mode == clipboard::Mode::Move;
-        if shell_items::paste_files(&files.paths, remove).is_ok() {
-            self.refresh();
+        action_log(&format!(
+            "paste_start count={} move={remove}",
+            files.paths.len()
+        ));
+        match shell_items::paste_files(&files.paths, remove) {
+            Ok(()) => {
+                action_log("paste_ok");
+                self.refresh();
+            }
+            Err(error) => action_log(&format!("paste_fail error={error}")),
         }
     }
 
@@ -161,6 +214,9 @@ impl DesktopApp {
             self.paste();
         }
         if let Some(point) = self.pending_click.take() {
+            if self.renaming.is_some() {
+                self.commit_rename();
+            }
             let hit = layout::hit_test(&self.tiles, point);
             self.selected = hit;
             // 点在图标上要让桌面拿到键盘，F2 / 方向键才可用。
@@ -183,8 +239,18 @@ impl DesktopApp {
                     None => (dir, true),
                 };
                 let hwnd = cover::find_cover_window().unwrap_or(std::ptr::null_mut());
-                match ctxmenu::show(&path, background, windows::Win32::Foundation::HWND(hwnd)) {
+                let action = ctxmenu::show(
+                    &path,
+                    background,
+                    windows::Win32::Foundation::HWND(hwnd),
+                    self.settings.write,
+                );
+                action_log(&format!("menu_action={action:?}"));
+                match action {
                     Action::Open => self.open_selected(),
+                    Action::Rename => self.start_rename(),
+                    Action::Copy => self.copy_selected(false),
+                    Action::Cut => self.copy_selected(true),
                     Action::Refresh => self.refresh(),
                     Action::Repair => {
                         if let Some(hwnd) = cover::find_cover_window() {
@@ -200,15 +266,33 @@ impl DesktopApp {
         let keys = std::mem::take(&mut self.pending_keys);
         let text = std::mem::take(&mut self.pending_text);
         if let Some((_, name)) = &mut self.renaming {
-            name.push_str(&text);
+            if !text.is_empty() {
+                if self.rename_select_all {
+                    name.clear();
+                    self.rename_select_all = false;
+                }
+                name.push_str(&text);
+            }
         }
         for key in keys {
             if let Some((_, name)) = &mut self.renaming {
                 match key {
-                    Key::Escape => self.renaming = None,
+                    Key::Escape => {
+                        self.renaming = None;
+                        self.rename_select_all = false;
+                    }
                     Key::Enter => self.commit_rename(),
                     Key::Backspace => {
-                        name.pop();
+                        if self.rename_select_all {
+                            name.clear();
+                            self.rename_select_all = false;
+                        } else {
+                            name.pop();
+                        }
+                    }
+                    Key::SelectAll => {
+                        name.clear();
+                        self.rename_select_all = false;
                     }
                     _ => {}
                 }
@@ -234,14 +318,7 @@ impl DesktopApp {
                 Key::Enter => self.open_selected(),
                 Key::Copy => self.copy_selected(false),
                 Key::Cut => self.copy_selected(true),
-                Key::F2 => {
-                    if self.settings.write
-                        && let Some(index) = self.selected
-                        && let Some(item) = self.items.get(index)
-                    {
-                        self.renaming = Some((index, item.name.clone()));
-                    }
-                }
+                Key::F2 => self.start_rename(),
                 Key::F5 => self.refresh(),
                 Key::Escape => self.selected = None,
                 _ => {}
@@ -295,6 +372,7 @@ impl App for DesktopApp {
         if !input.text.is_empty() {
             self.pending_text.push_str(&input.text);
         }
+        self.preedit.clone_from(&input.preedit);
         if !self.notified
             && (self.pending_click.is_some()
                 || self.pending_right_click.is_some()
@@ -317,7 +395,16 @@ impl App for DesktopApp {
                 ui.image(wallpaper)
                     .size(self.window_size.0, self.window_size.1);
             }
-            ui.custom_area(RENAME_TAG, Sizing::FILL, Sizing::FILL);
+            // 声明 IME 才能收到输入法键入/候选提交的字符；也让点击列表时区域获得焦点。
+            let area = ui
+                .custom_area(RENAME_TAG, Sizing::FILL, Sizing::FILL)
+                .ime()
+                .response();
+            if let Some((index, _)) = &self.renaming
+                && let Some(tile) = self.tiles.iter().find(|tile| tile.index == *index)
+            {
+                ui.set_ime_caret(&area, Rect::new(tile.x + 22.0, tile.y + 2.0, 1.0, 16.0));
+            }
         });
     }
 
@@ -349,12 +436,41 @@ impl App for DesktopApp {
             frame.text(font, (text_x, baseline), &item.name, ink, clip);
             if self.renaming.as_ref().is_some_and(|(index, _)| *index == tile.index) {
                 let name = &self.renaming.as_ref().unwrap().1;
-                let width = name.chars().count() as f32 * 8.0 + 18.0;
+                let width =
+                    (name.chars().count() + self.preedit.chars().count()) as f32 * 8.0 + 18.0;
+                let box_width = width.max(72.0);
+                let box_height = 20.0;
                 frame.rect(
-                    Rect::new(text_x, tile.y, width.max(72.0), 20.0),
+                    Rect::new(text_x, tile.y, box_width, box_height),
                     Color::hex(0xffffff),
                 );
+                let border = Color::hex(0x2563eb);
+                frame.rect(Rect::new(text_x, tile.y, box_width, 1.0), border);
+                frame.rect(
+                    Rect::new(text_x, tile.y + box_height - 1.0, box_width, 1.0),
+                    border,
+                );
+                frame.rect(Rect::new(text_x, tile.y, 1.0, box_height), border);
+                frame.rect(
+                    Rect::new(text_x + box_width - 1.0, tile.y, 1.0, box_height),
+                    border,
+                );
                 frame.text(font, (text_x + 3.0, baseline + 2.0), name, Color::hex(0x000000), clip);
+                if !self.preedit.is_empty() {
+                    let preedit_x = text_x + 3.0 + name.chars().count() as f32 * 8.0;
+                    let preedit_width = self.preedit.chars().count() as f32 * 8.0;
+                    frame.text(
+                        font,
+                        (preedit_x, baseline + 2.0),
+                        &self.preedit,
+                        Color::hex(0x1d4ed8),
+                        clip,
+                    );
+                    frame.rect(
+                        Rect::new(preedit_x, baseline + 13.0, preedit_width, 1.0),
+                        Color::hex(0x1d4ed8),
+                    );
+                }
             }
         }
     }
