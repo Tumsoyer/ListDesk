@@ -3,16 +3,18 @@
 本文件是 `cpui-desktop` 的施工约定与事实来源。项目是 Windows x64 上的独立桌面进程：
 用 CPUI 以纯 CPU 绘制壁纸、图标、标签和交互层，接管桌面但不打开文件管理器。
 这是一个全新项目，不复用、不引用、不复制 `rustyfiles` 的任何代码、crate、路径或模块；
-`docs/history/` 只保留旧项目的实现文档作为方法论参考，不是本项目的实现依据。
+产品与交互设计已提炼到 `docs/product-design.md`，`docs/history/` 只保留旧文档作为溯源与方法论参考，
+不是本项目的实现依据。
 
 ## 1. 先读什么
 
 | 文档 | 用途 |
 |---|---|
 | `docs/AGENTS.md` | 本文件：硬约束、架构边界、实现约束、验证方式 |
+| `docs/product-design.md` | 本项目产品与交互规格：定位、用户场景、操作、界面、性能与验收 |
 | `docs/README.md` | 文档索引与目录用途 |
 | `docs/session-prompts.md` | 新会话可直接复制的启动指令与施工提示词 |
-| `docs/history/` | 旧项目文档快照，仅供查阅踩坑与方法，不作为规格 |
+| `docs/history/` | 旧文档快照；`standalone-desktop-product.md` 的产品设计部分是 `product-design.md` 的来源，其余只供查阅踩坑 |
 
 版本、依赖、HEAD、产物大小与 SHA-256 一律现场读取，不照抄本文件里的历史数字。
 
@@ -80,3 +82,4 @@
 
 按 `docs/session-prompts.md` 的里程碑推进：M1 窗口与层级 → M2 数据与绘制 →
 M3 系统能力 → M4 成品。每个里程碑单独可编译、能跑并留下抓图证据后才算完成。
+产品行为与界面规格对照 `docs/product-design.md`，验收按其中的第 8 节执行。

@@ -2,7 +2,8 @@
 
 这份文件提供可直接整段复制的会话起点。项目是 `E:/git-hub/cpui-desktop`：
 用 CPUI 从零构建的 Windows x64 独立桌面进程，只画桌面、不开文件管理器，不依赖任何旧项目代码。
-`docs/AGENTS.md` 是唯一事实来源；本文只给可复制的启动指令、里程碑任务、检查清单与踩坑。
+`docs/AGENTS.md` 是实现约定的事实来源，产品与交互以 `docs/product-design.md` 为准；
+本文只给可复制的启动指令、里程碑任务、检查清单与踩坑。
 版本、依赖、HEAD、产物大小与 SHA-256 一律现场读取。
 
 ---
@@ -14,7 +15,9 @@
 不打开文件管理器，不复用任何旧项目的代码、crate、路径或模块。
 
 先读 docs/AGENTS.md，再按 docs/README.md 的索引读本次任务需要的文档。
-docs/history/ 只是旧文档快照，可作为踩坑参考，不是实现规格。
+产品与交互相关的任务必须读 docs/product-design.md；docs/history/ 只是旧文档快照，
+其中 standalone-desktop-product.md 的产品设计部分是 product-design.md 的来源，
+其余内容可作为踩坑参考，不是实现规格。
 回答用中文；版本、HEAD、依赖和产物信息一律现场读取，不照抄提示词里的数字。
 
 红线（完整约定见 docs/AGENTS.md）：
@@ -51,8 +54,10 @@ Win32 层在本项目内从头实现。只做 x64，不 push。
 3. 现场状态：目录清单、是否 git 仓库、git status、HEAD、Cargo.toml 是否存在；
    工作区若有改动先报告，不要覆盖。
 
-先读 docs/AGENTS.md 和 docs/README.md。docs/history/ 里的旧文档只用来识别
-「换框架也不会自动消失」的纯 Win32 问题；其中的 crate 名、文件路径、设置项和命令都不适用。
+先读 docs/AGENTS.md、docs/product-design.md 和 docs/README.md。
+产品行为、界面规格与验收按 docs/product-design.md 执行；docs/history/standalone-desktop-product.md
+的产品设计部分是它的来源，需要溯源时再回看原文。旧文档里的 crate 名、文件路径、设置项和命令都不适用，
+其余内容只用来识别「换框架也不会自动消失」的纯 Win32 问题。
 
 技术基线（代码里再确认）：
 - CPUI 0.1.x，Apache 2.0，winit + softbuffer 在 CPU 上光栅化，无 GPU 上下文；Windows 10 已验证。
@@ -97,7 +102,7 @@ M4 成品：release 构建、README 使用说明、便携包目录、SHA-256、�
 | 阶段 | 必须留下的证据 |
 |---|---|
 | 开工前 | 目录清单、git 状态、HEAD、CPUI 版本与来源、依赖方式 |
-| 设计 | 从 `docs/AGENTS.md` 第 4 节筛出的适用约束清单，写进项目设计说明 |
+| 设计 | 从 `docs/AGENTS.md` 第 4 节筛出的适用约束清单；对照 `docs/product-design.md` 的行为与界面规格写进项目设计说明 |
 | M1 | 取到 HWND 的代码位置、Win+D / 切程序 / 开关菜单的抓图与层级读数 |
 | M2 | 纯函数与单测清单、图标与标签抓图 |
 | M3 | 每项系统能力由谁提供（CPUI / 自写）、失败时的回退方案 |
@@ -115,7 +120,10 @@ M4 成品：release 构建、README 使用说明、便携包目录、SHA-256、�
 - **原生菜单不是 CPUI 的 ContextMenu**：桌面右键必须走 `IContextMenu` / `TrackPopupMenu`，
   否则「新建 / 打开方式 / 属性」不会出现。
 - **托盘、全局热键、单实例在 CPUI 0.1 里没有**：不要写「自带」的文档。
-- **性能数字要现场测**：官方数据来自 Apple M4 Pro，不能照抄进本项目文档。
+- **性能数字要现场测**：官方数据来自 Apple M4 Pro，旧文档里的实测值也不是本项目数据，
+  只能当目标量级参考，不能照抄进本项目文档。
+- **产品设计与实现源码要分开看**：产品设计取 `docs/product-design.md`（源自 `history/standalone-desktop-product.md`），
+  但旧文档里的 crate 名、命令行、配置目录和实测数字不能带入本项目代码或文档。
 - **旧项目只留在 `history/`**：不要从旧文档里复制 crate 名、路径和设置项到本项目代码。
 - **许可证**：CPUI 是 Apache 2.0；分发时保留 LICENSE 与 NOTICE。
 
