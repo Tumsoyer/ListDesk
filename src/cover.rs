@@ -24,12 +24,16 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_WINDOWPOSCHANGING, WINDOWPOS,
     CallWindowProcW, DispatchMessageW, EnumWindows, FindWindowExW, FindWindowW, GetClassNameW,
     GetCursorPos, GetSystemMetrics, GetWindow, GetWindowLongPtrW, GetWindowTextW,
-    GetWindowThreadProcessId, IsWindowVisible, PeekMessageW, SetWindowLongPtrW, SetWindowPos,
+    GetWindowThreadProcessId, IsWindow, IsWindowVisible, PeekMessageW, SetWindowLongPtrW,
+    SetWindowPos,
     SM_CXSCREEN, SM_CYSCREEN, TranslateMessage,
 };
 
 /// 覆盖窗口标题，同时作为窗口枚举的标识。
 pub const COVER_TITLE: &str = "cpui-desktop-cover";
+
+/// 找到的覆盖窗口句柄；命中后直接复用，避免每个输入帧都枚举全部顶层窗口。
+static COVER_HWND: AtomicIsize = AtomicIsize::new(0);
 
 /// 排查层级时可用 CPUIDESKTOP_COVER_LOG=1 打开临时日志。
 fn log(message: &str) {
@@ -140,8 +144,17 @@ struct FindWindowCtx {
     found: HWND,
 }
 
-/// 在当前进程里按标题找 CPUI 创建的顶层窗口。
+/// 在当前进程里按标题找 CPUI 创建的顶层窗口；找到后缓存，窗口失效再枚举。
 pub fn find_cover_window() -> Option<HWND> {
+    let cached = COVER_HWND.load(Ordering::Acquire);
+    if cached != 0 {
+        let hwnd = cached as HWND;
+        // SAFETY: 只查询句柄是否仍有效。
+        if unsafe { IsWindow(hwnd) } != 0 {
+            return Some(hwnd);
+        }
+        COVER_HWND.store(0, Ordering::Release);
+    }
     let mut ctx = FindWindowCtx {
         // SAFETY: 只读当前进程 ID。
         pid: unsafe { GetCurrentProcessId() },
@@ -155,7 +168,11 @@ pub fn find_cover_window() -> Option<HWND> {
             &mut ctx as *mut FindWindowCtx as LPARAM,
         );
     }
-    (!ctx.found.is_null()).then_some(ctx.found)
+    if ctx.found.is_null() {
+        return None;
+    }
+    COVER_HWND.store(ctx.found as isize, Ordering::Release);
+    Some(ctx.found)
 }
 
 unsafe extern "system" fn enum_find_cover(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -250,10 +267,9 @@ pub fn reinsert(hwnd: HWND) {
     } else {
         window_above_host(host)
     };
-    log(&format!("reinsert hwnd={hwnd:?} host={host:?} after={after:?}"));
     if after != hwnd {
         // SAFETY: hwnd 来自当前进程的有效窗口；只改 z-order，不激活、不移动、不缩放。
-        let ok = unsafe {
+        unsafe {
             SetWindowPos(
                 hwnd,
                 after,
@@ -262,9 +278,8 @@ pub fn reinsert(hwnd: HWND) {
                 0,
                 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
-            )
-        };
-        log(&format!("reinsert SetWindowPos={ok}"));
+            );
+        }
     }
     REPAIRING.store(false, Ordering::Release);
 }

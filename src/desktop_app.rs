@@ -783,6 +783,23 @@ impl DesktopApp {
         }
     }
 
+    /// 这一帧是否收到了待处理的输入；有就当场处理，避免多等一帧。
+    fn has_pending_input(&self) -> bool {
+        self.pending_click.is_some()
+            || self.pending_right_click.is_some()
+            || self.pending_rename_press.is_some()
+            || self.pending_rename_move.is_some()
+            || self.pending_rename_release
+            || !self.pending_keys.is_empty()
+            || self.pending_paste
+            || !self.pending_text.is_empty()
+            || self.pending_refresh
+            || self.pending_icon_size.is_some()
+            || self.pending_properties
+            || self.pending_copy_path.is_some()
+            || self.pending_shift_delete
+    }
+
     fn process_input(&mut self) {
         if self.renaming.is_none() && std::mem::take(&mut self.pending_paste) {
             self.paste();
@@ -1147,17 +1164,11 @@ impl App for DesktopApp {
             self.pending_text.push_str(&input.text);
         }
         self.preedit.clone_from(&input.preedit);
-        if !self.notified
-            && (self.pending_click.is_some()
-                || self.pending_right_click.is_some()
-                || self.pending_rename_press.is_some()
-                || self.pending_rename_move.is_some()
-                || self.pending_rename_release
-                || !self.pending_keys.is_empty()
-                || self.pending_paste
-                || !self.pending_text.is_empty()
-                || !self.pending_drops.is_empty())
-        {
+        // 输入当帧处理：选中、改名、按键的反馈直接画进这一帧，不再多等一次唤醒。
+        if self.has_pending_input() {
+            self.process_input();
+        }
+        if !self.notified && !self.pending_drops.is_empty() {
             if let Some(waker) = &self.waker {
                 waker.wake();
             }
