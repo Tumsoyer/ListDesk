@@ -7,15 +7,23 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr;
 
-use windows_sys::Win32::Foundation::{HANDLE, HWND};
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+use windows::Win32::UI::Shell::Common::{ITEMIDLIST, STRRET};
+use windows::Win32::UI::Shell::{
+    IShellFolder, SHCONTF_FOLDERS, SHCONTF_NONFOLDERS, SHGDN_FORPARSING, SHGDN_NORMAL,
+    SHGetDesktopFolder, StrRetToBufW,
+};
+use windows_sys::Win32::Foundation::{ERROR_SUCCESS, HANDLE, HWND};
 use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC,
     DeleteObject, GetDC, ReleaseDC,
 };
 use windows_sys::Win32::System::Com::CoTaskMemFree;
+use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows_sys::Win32::UI::Shell::{
-    FOLDERID_Desktop, SHFILEINFOW, SHGFI_ICON, SHGFI_SMALLICON, SHGetFileInfoW,
-    SHGetKnownFolderPath, ShellExecuteW,
+    FOLDERID_Desktop, FOLDERID_PublicDesktop, SHFILEINFOW, SHGFI_DISPLAYNAME, SHGFI_ICON,
+    SHGFI_PIDL, SHGFI_SMALLICON, SHGetFileInfoW, SHGetKnownFolderPath, SHParseDisplayName,
+    ShellExecuteW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DestroyIcon, DI_NORMAL, DrawIconEx, HICON, SW_SHOWNORMAL,
@@ -29,11 +37,29 @@ pub struct ShellItem {
     pub icon: Option<(u32, u32, Vec<u8>)>,
 }
 
-/// 读取当前用户的桌面文件夹路径。
+/// 当前用户与公共桌面的目录列表，用于文件监视。
+pub fn desktop_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    for id in [&FOLDERID_Desktop, &FOLDERID_PublicDesktop] {
+        if let Some(dir) = known_folder(id)
+            && dir.is_dir()
+            && !dirs.contains(&dir)
+        {
+            dirs.push(dir);
+        }
+    }
+    dirs
+}
+
+/// 当前用户桌面目录，复制与拖入的目标。
 pub fn desktop_dir() -> Option<PathBuf> {
+    known_folder(&FOLDERID_Desktop)
+}
+
+fn known_folder(id: &windows_sys::core::GUID) -> Option<PathBuf> {
     let mut raw: windows_sys::core::PWSTR = ptr::null_mut();
-    // SAFETY: FOLDERID_Desktop 是常量，raw 由本函数持有并在之后释放。
-    let hr = unsafe { SHGetKnownFolderPath(&FOLDERID_Desktop, 0, ptr::null_mut(), &mut raw) };
+    // SAFETY: id 是常量 GUID，raw 由本函数持有并在之后释放。
+    let hr = unsafe { SHGetKnownFolderPath(id, 0, ptr::null_mut(), &mut raw) };
     if hr < 0 || raw.is_null() {
         return None;
     }
@@ -50,39 +76,234 @@ pub fn desktop_dir() -> Option<PathBuf> {
     Some(PathBuf::from(String::from_utf16_lossy(&units)))
 }
 
-/// 列出桌面项，目录在前，名字不区分大小写排序。
+/// 枚举桌面命名空间：用户桌面、公共桌面与「此电脑 / 网络 / 回收站」等虚拟项一次取全。
 pub fn load() -> Vec<ShellItem> {
-    let Some(dir) = desktop_dir() else {
+    // SAFETY: COM 只在本函数内成对初始化；枚举出的 PIDL 逐个释放。
+    let mut items = unsafe {
+        let initialized = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        let items = enumerate_desktop();
+        if initialized {
+            CoUninitialize();
+        }
+        items
+    };
+    if items.is_empty() {
+        items = load_folders();
+    }
+    add_virtual_items(&mut items);
+    items.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    items
+}
+
+/// 桌面视图会额外注入「此电脑 / 网络 / 回收站」；IShellFolder 枚举不到它们，按桌面图标设置补齐。
+fn add_virtual_items(items: &mut Vec<ShellItem>) {
+    for clsid in [
+        "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}",
+        "::{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}",
+        "::{645FF040-5081-101B-9F08-00AA002F954E}",
+    ] {
+        let path = PathBuf::from(clsid);
+        if items.iter().any(|item| item.path == path) || hidden_on_desktop(clsid) {
+            continue;
+        }
+        if let Some(item) = virtual_item(clsid) {
+            items.push(item);
+        }
+    }
+}
+
+fn hidden_on_desktop(clsid: &str) -> bool {
+    const KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\HideDesktopIcons\\NewStartPanel";
+    let key = wide(Path::new(KEY));
+    let name = clsid.strip_prefix("::").unwrap_or(clsid);
+    let value = wide(Path::new(name));
+    let mut data = 0u32;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    // SAFETY: 键名与值名以 NUL 结尾，data 与 size 是本栈变量。
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_DWORD,
+            ptr::null_mut(),
+            (&mut data as *mut u32).cast(),
+            &mut size,
+        )
+    };
+    status == ERROR_SUCCESS && data == 1
+}
+
+fn virtual_item(clsid: &str) -> Option<ShellItem> {
+    let name = wide(Path::new(clsid));
+    let mut pidl: *mut windows_sys::Win32::UI::Shell::Common::ITEMIDLIST = ptr::null_mut();
+    // SAFETY: clsid 以 NUL 结尾；pidl 由 shell 分配，读完释放。
+    let hr = unsafe { SHParseDisplayName(name.as_ptr(), ptr::null_mut(), &mut pidl, 0, ptr::null_mut()) };
+    if hr < 0 || pidl.is_null() {
+        return None;
+    }
+    let mut info = SHFILEINFOW::default();
+    // SAFETY: SHGFI_PIDL 时首个参数是 PIDL；info 是本栈结构。
+    let ok = unsafe {
+        SHGetFileInfoW(
+            pidl.cast::<u16>(),
+            0,
+            &mut info,
+            std::mem::size_of::<SHFILEINFOW>() as u32,
+            SHGFI_ICON | SHGFI_SMALLICON | SHGFI_PIDL | SHGFI_DISPLAYNAME,
+        )
+    };
+    let icon = if ok != 0 && !info.hIcon.is_null() {
+        let icon = dib_from_icon(info.hIcon, 16);
+        // SAFETY: SHGetFileInfoW 返回的图标由调用方销毁。
+        unsafe {
+            DestroyIcon(info.hIcon);
+        }
+        icon
+    } else {
+        None
+    };
+    let len = info
+        .szDisplayName
+        .iter()
+        .position(|unit| *unit == 0)
+        .unwrap_or(0);
+    let name = if len == 0 {
+        clsid.to_owned()
+    } else {
+        String::from_utf16_lossy(&info.szDisplayName[..len])
+    };
+    // SAFETY: pidl 由 SHParseDisplayName 分配。
+    unsafe {
+        CoTaskMemFree(pidl.cast());
+    }
+    Some(ShellItem {
+        name,
+        path: PathBuf::from(clsid),
+        is_dir: true,
+        icon,
+    })
+}
+
+unsafe fn enumerate_desktop() -> Vec<ShellItem> {
+    // SAFETY: 调用方保证 COM 已初始化；所有 shell 指针都在本轮释放。
+    let Ok(desktop) = (unsafe { SHGetDesktopFolder() }) else {
         return Vec::new();
     };
-    let Ok(entries) = std::fs::read_dir(&dir) else {
+    let flags = (SHCONTF_FOLDERS.0 | SHCONTF_NONFOLDERS.0) as u32;
+    let mut enumerator = None;
+    // SAFETY: desktop 有效，enumerator 是本栈变量。
+    let hr = unsafe {
+        desktop.EnumObjects(
+            windows::Win32::Foundation::HWND(ptr::null_mut()),
+            flags,
+            &mut enumerator,
+        )
+    };
+    if hr.is_err() {
+        return Vec::new();
+    }
+    let Some(enumerator) = enumerator else {
         return Vec::new();
     };
-    let mut pairs: Vec<(String, bool)> = entries
-        .filter_map(Result::ok)
-        .filter_map(|entry| {
+    let mut items = Vec::new();
+    loop {
+        let pidl: *mut ITEMIDLIST = ptr::null_mut();
+        let mut fetched = 0u32;
+        // SAFETY: pidl 与 fetched 都是本栈变量，枚举器有效。
+        let hr = unsafe { enumerator.Next(&mut [pidl], Some(&mut fetched)) };
+        if hr.is_err() || fetched == 0 || pidl.is_null() {
+            break;
+        }
+        // SAFETY: pidl 属于 desktop，read_item 内部只读。
+        let item = unsafe { read_item(&desktop, pidl) };
+        // SAFETY: PIDL 由 IEnumIDList 分配，读完由调用方释放。
+        unsafe {
+            CoTaskMemFree(pidl as *const c_void);
+        }
+        if let Some(item) = item {
+            items.push(item);
+        }
+    }
+    items.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    items
+}
+
+unsafe fn read_item(desktop: &IShellFolder, pidl: *mut ITEMIDLIST) -> Option<ShellItem> {
+    // SAFETY: 调用方保证 pidl 在本次调用期间有效。
+    let name = unsafe { display_name(desktop, pidl, SHGDN_NORMAL, 260)? };
+    let parsing = unsafe { display_name(desktop, pidl, SHGDN_FORPARSING, 1024)? };
+    let path = PathBuf::from(parsing);
+    let is_dir = path.is_dir() || path.to_string_lossy().starts_with("::");
+    Some(ShellItem {
+        name,
+        path,
+        is_dir,
+        icon: icon_rgba_pidl(pidl, 16),
+    })
+}
+
+unsafe fn display_name(
+    folder: &IShellFolder,
+    pidl: *mut ITEMIDLIST,
+    flags: windows::Win32::UI::Shell::SHGDNF,
+    capacity: usize,
+) -> Option<String> {
+    let mut strret = STRRET::default();
+    // SAFETY: folder 与 pidl 有效，strret 是本栈变量。
+    unsafe { folder.GetDisplayNameOf(pidl, flags, &mut strret).ok()? };
+    let mut buffer = vec![0u16; capacity];
+    // SAFETY: strret 已填充，buffer 足够长。
+    unsafe { StrRetToBufW(&mut strret, Some(pidl), &mut buffer).ok()? };
+    let len = buffer
+        .iter()
+        .position(|unit| *unit == 0)
+        .unwrap_or(buffer.len());
+    if len == 0 {
+        return None;
+    }
+    Some(String::from_utf16_lossy(&buffer[..len]))
+}
+
+fn load_folders() -> Vec<ShellItem> {
+    let mut seen = Vec::new();
+    let mut items = Vec::new();
+    for dir in desktop_dirs() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.filter_map(Result::ok) {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if name.eq_ignore_ascii_case("desktop.ini") {
-                return None;
+            if name.eq_ignore_ascii_case("desktop.ini") || seen.contains(&name.to_lowercase()) {
+                continue;
             }
-            let is_dir = entry.file_type().ok()?.is_dir();
-            Some((name, is_dir))
-        })
-        .collect();
-    crate::layout::sort_items(&mut pairs);
-    pairs
-        .into_iter()
-        .map(|(name, is_dir)| {
-            let path = dir.join(&name);
-            let icon = icon_rgba(&path, 16);
-            ShellItem {
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            seen.push(name.to_lowercase());
+            items.push(ShellItem {
+                is_dir: file_type.is_dir(),
+                icon: icon_rgba(&path, 16),
                 name,
                 path,
-                is_dir,
-                icon,
-            }
-        })
-        .collect()
+            });
+        }
+    }
+    items.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    items
 }
 
 fn wide(path: &Path) -> Vec<u16> {
@@ -101,6 +322,29 @@ fn icon_rgba(path: &Path, size: u32) -> Option<(u32, u32, Vec<u8>)> {
             &mut info,
             std::mem::size_of::<SHFILEINFOW>() as u32,
             SHGFI_ICON | SHGFI_SMALLICON,
+        )
+    };
+    if ok == 0 || info.hIcon.is_null() {
+        return None;
+    }
+    let result = dib_from_icon(info.hIcon, size);
+    // SAFETY: SHGetFileInfoW 返回的图标由调用方销毁。
+    unsafe {
+        DestroyIcon(info.hIcon);
+    }
+    result
+}
+
+fn icon_rgba_pidl(pidl: *mut ITEMIDLIST, size: u32) -> Option<(u32, u32, Vec<u8>)> {
+    let mut info = SHFILEINFOW::default();
+    // SAFETY: SHGFI_PIDL 时首个参数是 PIDL；info 是本栈结构。
+    let ok = unsafe {
+        SHGetFileInfoW(
+            pidl.cast::<u16>(),
+            0,
+            &mut info,
+            std::mem::size_of::<SHFILEINFOW>() as u32,
+            SHGFI_ICON | SHGFI_SMALLICON | SHGFI_PIDL,
         )
     };
     if ok == 0 || info.hIcon.is_null() {
@@ -160,10 +404,27 @@ fn dib_from_icon(icon: HICON, size: u32) -> Option<(u32, u32, Vec<u8>)> {
     }
 }
 
-/// 用 Windows 默认程序打开一项；文件夹交给资源管理器。
+/// 用 Windows 默认程序打开一项；虚拟桌面项交给资源管理器。
 pub fn open(item: &ShellItem, hwnd: HWND) {
-    let file = wide(&item.path);
     let verb: Vec<u16> = "open\0".encode_utf16().collect();
+    let text = item.path.to_string_lossy();
+    if text.starts_with("::") {
+        let explorer: Vec<u16> = "explorer.exe\0".encode_utf16().collect();
+        let argument: Vec<u16> = text.encode_utf16().chain([0]).collect();
+        // SAFETY: 字符串都以 NUL 结尾，参数是 "::{CLSID}" 形式的命名空间项。
+        unsafe {
+            ShellExecuteW(
+                hwnd,
+                verb.as_ptr(),
+                explorer.as_ptr(),
+                argument.as_ptr(),
+                ptr::null(),
+                SW_SHOWNORMAL,
+            );
+        }
+        return;
+    }
+    let file = wide(&item.path);
     // SAFETY: 字符串都以 NUL 结尾，hwnd 可为桌面窗口。
     unsafe {
         ShellExecuteW(
@@ -214,14 +475,123 @@ fn unique_path(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-/// 重命名一项。默认只读开关由调用方检查。
+/// 把剪贴板里的文件或文件夹复制/移动进桌面；同名时追加序号。
+pub fn paste_files(paths: &[PathBuf], remove_source: bool) -> std::io::Result<()> {
+    let Some(dir) = desktop_dir() else {
+        return Ok(());
+    };
+    paste_into(&dir, paths, remove_source)
+}
+
+fn paste_into(dir: &Path, paths: &[PathBuf], remove_source: bool) -> std::io::Result<()> {
+    for path in paths {
+        if !path.exists() {
+            continue;
+        }
+        if remove_source && path.parent() == Some(dir) {
+            continue;
+        }
+        let Some(name) = path.file_name() else {
+            continue;
+        };
+        let target = unique_path(&dir.join(name));
+        if remove_source {
+            if std::fs::rename(path, &target).is_err() {
+                copy_any(path, &target)?;
+                remove_any(path)?;
+            }
+        } else {
+            copy_any(path, &target)?;
+        }
+    }
+    Ok(())
+}
+
+fn copy_any(source: &Path, target: &Path) -> std::io::Result<()> {
+    if source.is_dir() {
+        copy_dir(source, target)
+    } else {
+        std::fs::copy(source, target).map(|_| ())
+    }
+}
+
+fn copy_dir(source: &Path, target: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(target)?;
+    for entry in std::fs::read_dir(source)? {
+        let entry = entry?;
+        let to = target.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir(&entry.path(), &to)?;
+        } else {
+            std::fs::copy(entry.path(), to)?;
+        }
+    }
+    Ok(())
+}
+
+fn remove_any(path: &Path) -> std::io::Result<()> {
+    if path.is_dir() {
+        std::fs::remove_dir_all(path)
+    } else {
+        std::fs::remove_file(path)
+    }
+}
+
+/// 重命名一项。写开关由调用方检查；新名字没带扩展名时保留原扩展名，
+/// 这样重命名快捷方式不会把 `.lnk` 丢掉。
 pub fn rename(item: &ShellItem, new_name: &str) -> std::io::Result<()> {
-    let parent = item.path.parent().ok_or_else(|| {
+    let target = renamed_path(&item.path, new_name).ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "桌面项没有父目录")
     })?;
-    std::fs::rename(&item.path, parent.join(new_name))
+    std::fs::rename(&item.path, target)
+}
+
+/// 新名字没带扩展名时保留原扩展名，重命名快捷方式不会把 `.lnk` 丢掉。
+fn renamed_path(path: &Path, new_name: &str) -> Option<PathBuf> {
+    let parent = path.parent()?;
+    let target_name = if Path::new(new_name).extension().is_some() {
+        new_name.to_owned()
+    } else if let Some(extension) = path.extension() {
+        format!("{new_name}.{}", extension.to_string_lossy())
+    } else {
+        new_name.to_owned()
+    };
+    Some(parent.join(target_name))
 }
 
 /// 保留 HANDLE 导入，便于以后加入目录句柄监视；当前桌面读取不需要它。
 #[allow(dead_code)]
 fn _handle_type(_: HANDLE) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rename_keeps_original_extension() {
+        assert_eq!(
+            renamed_path(Path::new("C:\\Desktop\\Chrome.lnk"), "Browser"),
+            Some(PathBuf::from("C:\\Desktop\\Browser.lnk"))
+        );
+        assert_eq!(
+            renamed_path(Path::new("C:\\Desktop\\note.txt"), "note.md"),
+            Some(PathBuf::from("C:\\Desktop\\note.md"))
+        );
+    }
+
+    #[test]
+    fn paste_copies_and_avoids_overwriting() {
+        let root = std::env::temp_dir().join(format!("cpui-paste-{}", std::process::id()));
+        let source = root.join("source");
+        let target = root.join("target");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+        let file = source.join("a.txt");
+        std::fs::write(&file, b"one").unwrap();
+        paste_into(&target, std::slice::from_ref(&file), false).unwrap();
+        paste_into(&target, std::slice::from_ref(&file), false).unwrap();
+        assert!(target.join("a.txt").is_file());
+        assert!(target.join("a (2).txt").is_file());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

@@ -18,7 +18,9 @@ pub struct Column {
     pub rows: usize,
 }
 
-/// 按名字排序，目录在前；比较不区分大小写。
+/// 按名字排序，目录在前；比较不区分大小写。桌面项现在由 shell 枚举后自行排序，
+/// 这个纯函数保留给布局排序的单测使用。
+#[cfg(test)]
 pub fn sort_items(items: &mut [(String, bool)]) {
     items.sort_by(|(a, a_dir), (b, b_dir)| {
         b_dir.cmp(a_dir).then_with(|| a.to_lowercase().cmp(&b.to_lowercase()))

@@ -5,8 +5,11 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
-use cpui::{App, AppControl, Bitmap, Color, Font, Frame, Key, Rect, Sizing, Ui, Waker, Window};
+use cpui::{
+    App, AppControl, Bitmap, Color, Font, Frame, Key, KeyCode, Rect, Sizing, Ui, Waker, Window,
+};
 
+use crate::clipboard;
 use crate::cover;
 use crate::ctxmenu::{self, Action};
 use crate::folderwatch;
@@ -32,9 +35,10 @@ pub struct DesktopApp {
     pending_keys: Vec<Key>,
     pending_text: String,
     pending_drops: Vec<PathBuf>,
+    pending_paste: bool,
     last_click: Option<(usize, Instant)>,
     settings: Settings,
-    watch: Option<folderwatch::Watch>,
+    watch: Vec<folderwatch::Watch>,
     wallpaper: Option<Bitmap>,
     wallpaper_watch: Option<wallpaper::Watch>,
     quit: Arc<AtomicBool>,
@@ -60,9 +64,10 @@ impl DesktopApp {
             pending_keys: Vec::new(),
             pending_text: String::new(),
             pending_drops: Vec::new(),
+            pending_paste: false,
             last_click: None,
             settings,
-            watch: None,
+            watch: Vec::new(),
             wallpaper: None,
             wallpaper_watch: None,
             quit: Arc::new(AtomicBool::new(false)),
@@ -120,7 +125,41 @@ impl DesktopApp {
         }
     }
 
+    fn copy_selected(&self, cut: bool) {
+        let Some(index) = self.selected else {
+            return;
+        };
+        let Some(item) = self.items.get(index) else {
+            return;
+        };
+        if item.path.to_string_lossy().starts_with("::") {
+            return;
+        }
+        let mode = if cut {
+            clipboard::Mode::Move
+        } else {
+            clipboard::Mode::Copy
+        };
+        clipboard::set_files(std::slice::from_ref(&item.path), mode);
+    }
+
+    fn paste(&mut self) {
+        if !self.settings.write {
+            return;
+        }
+        let Some(files) = clipboard::files() else {
+            return;
+        };
+        let remove = files.mode == clipboard::Mode::Move;
+        if shell_items::paste_files(&files.paths, remove).is_ok() {
+            self.refresh();
+        }
+    }
+
     fn process_input(&mut self) {
+        if self.renaming.is_none() && std::mem::take(&mut self.pending_paste) {
+            self.paste();
+        }
         if let Some(point) = self.pending_click.take() {
             let hit = layout::hit_test(&self.tiles, point);
             self.selected = hit;
@@ -193,6 +232,8 @@ impl DesktopApp {
                     self.selected = Some(layout::move_index(current, rows, self.items.len(), move_key));
                 }
                 Key::Enter => self.open_selected(),
+                Key::Copy => self.copy_selected(false),
+                Key::Cut => self.copy_selected(true),
                 Key::F2 => {
                     if self.settings.write
                         && let Some(index) = self.selected
@@ -242,6 +283,12 @@ impl App for DesktopApp {
             }
         }
         self.pending_keys.extend(input.keys.iter().copied());
+        if input.shortcuts.iter().any(|shortcut| {
+            matches!(shortcut.key, KeyCode::Char('v' | 'V'))
+                && (shortcut.mods.ctrl || shortcut.mods.cmd)
+        }) {
+            self.pending_paste = true;
+        }
         if !input.dropped.is_empty() {
             self.pending_drops.extend(input.dropped.iter().cloned());
         }
@@ -252,6 +299,7 @@ impl App for DesktopApp {
             && (self.pending_click.is_some()
                 || self.pending_right_click.is_some()
                 || !self.pending_keys.is_empty()
+                || self.pending_paste
                 || !self.pending_text.is_empty()
                 || !self.pending_drops.is_empty())
         {
@@ -341,16 +389,23 @@ impl App for DesktopApp {
             std::thread::spawn(move || cover::attach_and_watch(stop));
             self.refresh();
             if let Some(waker) = &self.waker {
-                if let Some(dir) = shell_items::desktop_dir() {
-                    self.watch = folderwatch::start(&dir, waker.clone(), Arc::clone(&self.stop));
-                }
+                self.watch = shell_items::desktop_dirs()
+                    .into_iter()
+                    .filter_map(|dir| {
+                        folderwatch::start(&dir, waker.clone(), Arc::clone(&self.stop))
+                    })
+                    .collect();
                 self.wallpaper = wallpaper::load();
                 self.wallpaper_watch = wallpaper::watch(waker.clone(), Arc::clone(&self.stop));
             }
         } else if self.started {
             self.process_drops();
             self.process_input();
-            if self.watch.as_ref().is_some_and(folderwatch::Watch::take_changed) {
+            let mut changed = false;
+            for watch in &self.watch {
+                changed |= watch.take_changed();
+            }
+            if changed {
                 self.refresh();
             }
             if self

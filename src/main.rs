@@ -1,3 +1,4 @@
+mod clipboard;
 mod cover;
 mod ctxmenu;
 mod desktop_app;
