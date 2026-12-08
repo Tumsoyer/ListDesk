@@ -12,7 +12,8 @@ use std::thread;
 use std::time::Duration;
 
 use windows_sys::core::BOOL;
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
 use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -20,8 +21,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
     WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_WINDOWPOSCHANGING, WINDOWPOS,
     CallWindowProcW, DispatchMessageW, EnumWindows, FindWindowExW, FindWindowW, GetClassNameW,
-    GetSystemMetrics, GetWindowLongPtrW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
-    PeekMessageW, SetWindowLongPtrW, SetWindowPos, SM_CXSCREEN, SM_CYSCREEN, TranslateMessage,
+    GetCursorPos, GetSystemMetrics, GetWindowLongPtrW, GetWindowTextW, GetWindowThreadProcessId,
+    IsWindowVisible, PeekMessageW, SetWindowLongPtrW, SetWindowPos, SM_CXSCREEN,
+    SM_CYSCREEN, TranslateMessage,
 };
 
 /// 覆盖窗口标题，同时作为窗口枚举的标识。
@@ -50,6 +52,19 @@ static ORIGINAL_WNDPROC: AtomicIsize = AtomicIsize::new(0);
 static NEEDS_REINSERT: AtomicBool = AtomicBool::new(false);
 
 type WndProc = unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT;
+
+/// 取鼠标在覆盖窗口客户区的位置；CPUI 在未跟踪到光标时回退到这里。
+pub fn cursor_position() -> Option<(f32, f32)> {
+    let hwnd = find_cover_window()?;
+    let mut point = POINT::default();
+    // SAFETY: point 是本栈变量，hwnd 是本进程有效窗口。
+    unsafe {
+        if GetCursorPos(&mut point) == 0 || ScreenToClient(hwnd, &mut point) == 0 {
+            return None;
+        }
+    }
+    Some((point.x as f32, point.y as f32))
+}
 
 /// 覆盖窗口的 CPUI 选项：铺满主屏但少一行，任务栏始终可见。
 pub fn options() -> cpui::Options {

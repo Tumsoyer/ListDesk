@@ -1,15 +1,34 @@
-//! CPUI 应用：常驻后台，首帧打开桌面覆盖窗口。
+//! CPUI 应用：常驻后台，首帧打开桌面覆盖窗口，绘制并转发桌面交互。
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::time::Instant;
 
-use cpui::{App, AppControl, Ui, Window};
+use cpui::{App, AppControl, Color, Font, Frame, Key, Rect, Sizing, Ui, Waker, Window};
 
 use crate::cover;
+use crate::layout::{self, Move};
+use crate::shell_items::{self, ShellItem};
+
+const DOUBLE_CLICK: std::time::Duration = std::time::Duration::from_millis(500);
+const RENAME_TAG: u32 = 1;
 
 pub struct DesktopApp {
     started: bool,
     stop: Arc<AtomicBool>,
+    window_size: (f32, f32),
+    items: Vec<ShellItem>,
+    tiles: Vec<layout::Tile>,
+    selected: Option<usize>,
+    renaming: Option<(usize, String)>,
+    pending_click: Option<(f32, f32)>,
+    pending_keys: Vec<Key>,
+    pending_text: String,
+    last_click: Option<(usize, Instant)>,
+    write_enabled: bool,
+    waker: Option<Waker>,
+    notified: bool,
+    want_focus: bool,
 }
 
 impl DesktopApp {
@@ -17,7 +36,132 @@ impl DesktopApp {
         Self {
             started: false,
             stop: Arc::new(AtomicBool::new(false)),
+            window_size: (0.0, 0.0),
+            items: Vec::new(),
+            tiles: Vec::new(),
+            selected: None,
+            renaming: None,
+            pending_click: None,
+            pending_keys: Vec::new(),
+            pending_text: String::new(),
+            last_click: None,
+            write_enabled: std::env::var_os("CPUIDESKTOP_ENABLE_WRITE").is_some(),
+            waker: None,
+            notified: false,
+            want_focus: false,
         }
+    }
+
+    fn relayout(&mut self) {
+        let names: Vec<String> = self.items.iter().map(|item| item.name.clone()).collect();
+        let (tiles, _) = layout::list_layout(
+            &names,
+            self.window_size,
+            16.0,
+            22.0,
+            2.0,
+            8.0,
+            16.0,
+            110.0,
+            |name| name.chars().count() as f32 * 12.0,
+        );
+        self.tiles = tiles;
+    }
+
+    fn refresh(&mut self) {
+        self.items = shell_items::load();
+        self.selected = None;
+        self.renaming = None;
+        self.relayout();
+    }
+
+    fn commit_rename(&mut self) {
+        let Some((index, name)) = self.renaming.take() else {
+            return;
+        };
+        if !self.write_enabled || name.trim().is_empty() {
+            return;
+        }
+        if let Some(item) = self.items.get(index) {
+            let _ = shell_items::rename(item, name.trim());
+        }
+        self.refresh();
+    }
+
+    fn process_input(&mut self) {
+        if let Some(point) = self.pending_click.take() {
+            let hit = layout::hit_test(&self.tiles, point);
+            self.selected = hit;
+            // 点在图标上要让桌面拿到键盘，F2 / 方向键才可用。
+            self.want_focus |= hit.is_some();
+            let now = Instant::now();
+            let double = hit.is_some()
+                && self.last_click.is_some_and(|(index, at)| index == hit.unwrap() && now.duration_since(at) < DOUBLE_CLICK);
+            self.last_click = hit.map(|index| (index, now));
+            if double {
+                self.open_selected();
+            }
+        }
+
+        let keys = std::mem::take(&mut self.pending_keys);
+        let text = std::mem::take(&mut self.pending_text);
+        if let Some((_, name)) = &mut self.renaming {
+            name.push_str(&text);
+        }
+        for key in keys {
+            if let Some((_, name)) = &mut self.renaming {
+                match key {
+                    Key::Escape => self.renaming = None,
+                    Key::Enter => self.commit_rename(),
+                    Key::Backspace => {
+                        name.pop();
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            match key {
+                Key::Left | Key::Right | Key::Up | Key::Down => {
+                    let move_key = match key {
+                        Key::Left => Move::Left,
+                        Key::Right => Move::Right,
+                        Key::Up => Move::Up,
+                        _ => Move::Down,
+                    };
+                    let current = self.selected.unwrap_or(0);
+                    let rows = self
+                        .tiles
+                        .iter()
+                        .take_while(|tile| tile.index == 0 || tile.x == self.tiles[0].x)
+                        .count()
+                        .max(1);
+                    self.selected = Some(layout::move_index(current, rows, self.items.len(), move_key));
+                }
+                Key::Enter => self.open_selected(),
+                Key::F2 => {
+                    if self.write_enabled
+                        && let Some(index) = self.selected
+                        && let Some(item) = self.items.get(index)
+                    {
+                        self.renaming = Some((index, item.name.clone()));
+                    }
+                }
+                Key::F5 => self.refresh(),
+                Key::Escape => self.selected = None,
+                _ => {}
+            }
+        }
+    }
+
+    fn open_selected(&self) {
+        let Some(index) = self.selected else {
+            return;
+        };
+        let Some(item) = self.items.get(index) else {
+            return;
+        };
+        let hwnd = cover::find_cover_window().unwrap_or(std::ptr::null_mut());
+        shell_items::open(item, hwnd);
     }
 }
 
@@ -29,25 +173,91 @@ impl Default for DesktopApp {
 
 impl App for DesktopApp {
     fn ui(&mut self, ui: &mut Ui<'_>) {
-        // M1 验证用高对比色块，确认透明窗口确实由 CPUI 光栅化。
-        ui.canvas(160, 60).paint(|painter| {
-            let (width, height) = painter.size();
-            painter.rect(
-                cpui::Rect::new(0.0, 0.0, width, height),
-                cpui::Color::hex(0x16a34a),
-            );
-        });
+        let size = ui.window_size();
+        if size != self.window_size {
+            self.window_size = size;
+            self.relayout();
+        }
+        // ui() 每帧可能多遍，只有第一遍会给出输入；这里只做事件转交。
+        let input = ui.input();
+        if input.pressed {
+            let pointer = ui.pointer().or_else(cover::cursor_position);
+            if let Some(pointer) = pointer {
+                self.pending_click = Some(pointer);
+            }
+        }
+        self.pending_keys.extend(input.keys.iter().copied());
+        if !input.text.is_empty() {
+            self.pending_text.push_str(&input.text);
+        }
+        if !self.notified
+            && (self.pending_click.is_some() || !self.pending_keys.is_empty() || !self.pending_text.is_empty())
+        {
+            if let Some(waker) = &self.waker {
+                waker.wake();
+            }
+            self.notified = true;
+        }
+        if self.want_focus {
+            ui.focus_window();
+            self.want_focus = false;
+        }
+        ui.custom_area(RENAME_TAG, Sizing::FILL, Sizing::FILL);
+    }
+
+    fn paint(&mut self, tag: u32, frame: &mut Frame<'_>, rect: Rect) {
+        if tag != RENAME_TAG {
+            return;
+        }
+        let clip = rect;
+        let font = Font::ui(12.0);
+        for (tile, item) in self.tiles.iter().zip(self.items.iter()) {
+            if self.selected == Some(tile.index) {
+                frame.rounded(
+                    Rect::new(tile.x, tile.y, tile.width, tile.height),
+                    3.0,
+                    Color::hex(0x2563eb).alpha(0.35),
+                );
+            }
+            if let Some((width, height, rgba)) = &item.icon {
+                frame.pixels((tile.x, tile.y), *width, *height, rgba, clip);
+            }
+            let text_x = tile.x + 22.0;
+            let baseline = tile.y + 14.0;
+            let ink = if item.is_dir {
+                Color::hex(0xdbeafe)
+            } else {
+                Color::hex(0xffffff)
+            };
+            frame.text(font, (text_x + 1.0, baseline + 1.0), &item.name, Color::hex(0x000000).alpha(0.8), clip);
+            frame.text(font, (text_x, baseline), &item.name, ink, clip);
+            if self.renaming.as_ref().is_some_and(|(index, _)| *index == tile.index) {
+                let name = &self.renaming.as_ref().unwrap().1;
+                let width = name.chars().count() as f32 * 8.0 + 18.0;
+                frame.rect(
+                    Rect::new(text_x, tile.y, width.max(72.0), 20.0),
+                    Color::hex(0xffffff),
+                );
+                frame.text(font, (text_x + 3.0, baseline + 2.0), name, Color::hex(0x000000), clip);
+            }
+        }
     }
 
     fn update(&mut self, app: &mut AppControl<'_>) {
+        if self.waker.is_none() {
+            self.waker = Some(app.waker());
+        }
+        self.notified = false;
         let just_opened = !self.started;
         if just_opened {
             self.started = true;
             app.open_window(Window::MAIN, cover::options());
             let stop = Arc::clone(&self.stop);
             std::thread::spawn(move || cover::attach_and_watch(stop));
+            self.refresh();
+        } else {
+            self.process_input();
         }
-        // 首帧的 windows() 还是打开前的快照，不能据此退出。
         if !just_opened && app.windows().is_empty() {
             app.quit();
         }

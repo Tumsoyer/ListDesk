@@ -1,5 +1,7 @@
 mod cover;
 mod desktop_app;
+mod layout;
+mod shell_items;
 
 use cpui::Options;
 
