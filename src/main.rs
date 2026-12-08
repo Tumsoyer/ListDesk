@@ -5,6 +5,7 @@ mod layout;
 mod settings;
 mod shell_items;
 mod single_instance;
+mod tray;
 mod wallpaper;
 
 use cpui::Options;

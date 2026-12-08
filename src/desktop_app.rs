@@ -12,6 +12,7 @@ use crate::folderwatch;
 use crate::layout::{self, Move};
 use crate::settings::Settings;
 use crate::shell_items::{self, ShellItem};
+use crate::tray;
 use crate::wallpaper;
 
 const DOUBLE_CLICK: std::time::Duration = std::time::Duration::from_millis(500);
@@ -34,6 +35,9 @@ pub struct DesktopApp {
     watch: Option<folderwatch::Watch>,
     wallpaper: Option<Bitmap>,
     wallpaper_watch: Option<wallpaper::Watch>,
+    quit: Arc<AtomicBool>,
+    repair: Arc<AtomicBool>,
+    tray_started: bool,
     waker: Option<Waker>,
     notified: bool,
     want_focus: bool,
@@ -58,6 +62,9 @@ impl DesktopApp {
             watch: None,
             wallpaper: None,
             wallpaper_watch: None,
+            quit: Arc::new(AtomicBool::new(false)),
+            repair: Arc::new(AtomicBool::new(false)),
+            tray_started: false,
             waker: None,
             notified: false,
             want_focus: false,
@@ -275,6 +282,23 @@ impl App for DesktopApp {
         if self.waker.is_none() {
             self.waker = Some(app.waker());
         }
+        if !self.tray_started {
+            tray::start(
+                app.waker(),
+                Arc::clone(&self.quit),
+                Arc::clone(&self.repair),
+            );
+            self.tray_started = true;
+        }
+        if self.quit.load(std::sync::atomic::Ordering::Acquire) {
+            app.quit();
+            return;
+        }
+        if self.repair.swap(false, std::sync::atomic::Ordering::AcqRel)
+            && let Some(hwnd) = cover::find_cover_window()
+        {
+            cover::reinsert(hwnd);
+        }
         self.notified = false;
         let just_opened = !self.started && self.settings.takeover;
         if just_opened {
@@ -313,5 +337,6 @@ impl App for DesktopApp {
 impl Drop for DesktopApp {
     fn drop(&mut self) {
         self.stop.store(true, std::sync::atomic::Ordering::Release);
+        tray::shutdown();
     }
 }
