@@ -1,5 +1,6 @@
 mod cover;
 mod desktop_app;
+mod folderwatch;
 mod layout;
 mod settings;
 mod shell_items;

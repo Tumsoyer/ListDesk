@@ -8,6 +8,7 @@ use std::time::Instant;
 use cpui::{App, AppControl, Color, Font, Frame, Key, Rect, Sizing, Ui, Waker, Window};
 
 use crate::cover;
+use crate::folderwatch;
 use crate::layout::{self, Move};
 use crate::settings::Settings;
 use crate::shell_items::{self, ShellItem};
@@ -29,6 +30,7 @@ pub struct DesktopApp {
     pending_drops: Vec<PathBuf>,
     last_click: Option<(usize, Instant)>,
     settings: Settings,
+    watch: Option<folderwatch::Watch>,
     waker: Option<Waker>,
     notified: bool,
     want_focus: bool,
@@ -50,6 +52,7 @@ impl DesktopApp {
             pending_drops: Vec::new(),
             last_click: None,
             settings,
+            watch: None,
             waker: None,
             notified: false,
             want_focus: false,
@@ -269,9 +272,17 @@ impl App for DesktopApp {
             let stop = Arc::clone(&self.stop);
             std::thread::spawn(move || cover::attach_and_watch(stop));
             self.refresh();
+            if let Some(waker) = &self.waker
+                && let Some(dir) = shell_items::desktop_dir()
+            {
+                self.watch = folderwatch::start(&dir, waker.clone(), Arc::clone(&self.stop));
+            }
         } else if self.started {
             self.process_drops();
             self.process_input();
+            if self.watch.as_ref().is_some_and(folderwatch::Watch::take_changed) {
+                self.refresh();
+            }
         }
         if self.settings.takeover && !just_opened && app.windows().is_empty() {
             app.quit();
