@@ -140,6 +140,7 @@ pub struct DesktopApp {
     wallpaper_watch: Option<wallpaper::Watch>,
     quit: Arc<AtomicBool>,
     repair: Arc<AtomicBool>,
+    write_flag: Arc<AtomicBool>,
     tray_started: bool,
     waker: Option<Waker>,
     notified: bool,
@@ -192,6 +193,7 @@ impl DesktopApp {
             wallpaper_watch: None,
             quit: Arc::new(AtomicBool::new(false)),
             repair: Arc::new(AtomicBool::new(false)),
+            write_flag: Arc::new(AtomicBool::new(settings.write)),
             tray_started: false,
             waker: None,
             notified: false,
@@ -677,9 +679,6 @@ impl DesktopApp {
         }
         self.settings.icon_size = size;
         action_log(&format!("icon_size_set size={size:?}"));
-        if let Err(error) = self.settings.save() {
-            action_log(&format!("settings_save_fail error={error}"));
-        }
         self.refresh();
     }
 
@@ -689,9 +688,6 @@ impl DesktopApp {
         }
         self.settings.sort = sort;
         action_log(&format!("sort_set key={sort:?}"));
-        if let Err(error) = self.settings.save() {
-            action_log(&format!("settings_save_fail error={error}"));
-        }
         self.refresh();
     }
 
@@ -701,24 +697,7 @@ impl DesktopApp {
         }
         self.settings.descending = descending;
         action_log(&format!("sort_order_set descending={descending}"));
-        if let Err(error) = self.settings.save() {
-            action_log(&format!("settings_save_fail error={error}"));
-        }
         self.refresh();
-    }
-
-    fn apply_writable(&mut self, writable: bool) {
-        if self.settings.write == writable {
-            return;
-        }
-        self.settings.write = writable;
-        action_log(&format!("writable_set write={writable}"));
-        if let Err(error) = self.settings.save() {
-            action_log(&format!("settings_save_fail error={error}"));
-        }
-        if !writable {
-            self.cut_paths.clear();
-        }
     }
 
     fn open_keyboard_menu(&mut self) {
@@ -795,7 +774,6 @@ impl DesktopApp {
             Action::SetIconSize(size) => self.apply_icon_size(size),
             Action::SetSort(sort) => self.apply_sort(sort),
             Action::SetSortOrder(descending) => self.apply_sort_order(descending),
-            Action::SetWritable(writable) => self.apply_writable(writable),
             Action::None => {}
         }
     }
@@ -1077,6 +1055,13 @@ impl DesktopApp {
 
 impl App for DesktopApp {
     fn ui(&mut self, ui: &mut Ui<'_>) {
+        let writable = self.write_flag.load(std::sync::atomic::Ordering::Acquire);
+        if writable != self.settings.write {
+            self.settings.write = writable;
+            if !writable {
+                self.cut_paths.clear();
+            }
+        }
         let size = ui.window_size();
         if size != self.window_size {
             self.window_size = size;
@@ -1394,6 +1379,7 @@ impl App for DesktopApp {
                 app.waker(),
                 Arc::clone(&self.quit),
                 Arc::clone(&self.repair),
+                Arc::clone(&self.write_flag),
             );
             self.tray_started = true;
         }

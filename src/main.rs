@@ -17,7 +17,7 @@ fn main() -> Result<(), cpui::Error> {
         eprintln!("cpui-desktop 已在运行");
         return Ok(());
     }
-    let settings = settings::Settings::load();
+    let settings = settings::Settings::default();
     cpui::run_in_background(
         Options::new("cpui-desktop"),
         desktop_app::DesktopApp::new(settings),

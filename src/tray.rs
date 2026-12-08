@@ -1,6 +1,6 @@
 //! 系统托盘：CPUI 0.1 没有托盘能力，这里用 Win32 Shell_NotifyIcon 自建。
 //!
-//! 托盘菜单只做桌面进程自己的动作：修复层级与退出；不注册全局热键。
+//! 托盘菜单只做桌面进程自己的动作：允许修改、修复层级与退出；不注册全局热键。
 
 #![allow(unsafe_code)]
 
@@ -19,9 +19,10 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, GetCursorPos, GetMessageW, HWND_MESSAGE, IDI_APPLICATION, LoadIconW,
-    MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
-    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP,
-    WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
+    MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
+    SetForegroundWindow, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
+    TranslateMessage, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONUP, WM_NULL,
+    WM_RBUTTONUP, WNDCLASSW,
 };
 
 /// 排查托盘时可用 CPUIDESKTOP_TRAY_LOG=1 打开临时日志。
@@ -43,20 +44,28 @@ fn log(message: &str) {
 const TRAY_CALLBACK: u32 = WM_APP + 1;
 const CMD_REPAIR: usize = 1;
 const CMD_QUIT: usize = 2;
+const CMD_WRITE: usize = 3;
 const TRAY_ID: u32 = 1;
 
 static WAKER: OnceLock<Waker> = OnceLock::new();
 static QUIT: OnceLock<Arc<AtomicBool>> = OnceLock::new();
 static REPAIR: OnceLock<Arc<AtomicBool>> = OnceLock::new();
+static WRITE: OnceLock<Arc<AtomicBool>> = OnceLock::new();
 static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
 
 /// 启动托盘线程。只允许启动一次；重复调用直接返回。
-pub fn start(waker: Waker, quit: Arc<AtomicBool>, repair: Arc<AtomicBool>) {
+pub fn start(
+    waker: Waker,
+    quit: Arc<AtomicBool>,
+    repair: Arc<AtomicBool>,
+    write: Arc<AtomicBool>,
+) {
     if WAKER.set(waker).is_err() {
         return;
     }
     let _ = QUIT.set(quit);
     let _ = REPAIR.set(repair);
+    let _ = WRITE.set(write);
     thread::spawn(run);
 }
 
@@ -200,8 +209,19 @@ fn show_menu(hwnd: HWND) {
     }
     let repair = wide("修复桌面层级");
     let quit = wide("退出");
+    let write = wide("允许修改桌面项");
+    let writable = WRITE
+        .get()
+        .is_some_and(|flag| flag.load(Ordering::Acquire));
     // SAFETY: 菜单句柄有效，文案以 NUL 结尾。
     unsafe {
+        let flags = if writable {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING
+        };
+        AppendMenuW(menu, flags, CMD_WRITE, write.as_ptr());
+        AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
         AppendMenuW(menu, MF_STRING, CMD_REPAIR, repair.as_ptr());
         AppendMenuW(menu, MF_STRING, CMD_QUIT, quit.as_ptr());
     }
@@ -229,6 +249,12 @@ fn show_menu(hwnd: HWND) {
         PostMessageW(hwnd, WM_NULL, 0, 0);
     }
     match command as usize {
+        CMD_WRITE => {
+            if let Some(write) = WRITE.get() {
+                write.fetch_xor(true, Ordering::AcqRel);
+            }
+            wake();
+        }
         CMD_REPAIR => {
             if let Some(repair) = REPAIR.get() {
                 repair.store(true, Ordering::Release);
