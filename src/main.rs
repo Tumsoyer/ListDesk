@@ -1,10 +1,20 @@
 mod cover;
 mod desktop_app;
 mod layout;
+mod settings;
 mod shell_items;
+mod single_instance;
 
 use cpui::Options;
 
 fn main() -> Result<(), cpui::Error> {
-    cpui::run_in_background(Options::new("cpui-desktop"), desktop_app::DesktopApp::new())
+    if !single_instance::acquire() {
+        eprintln!("cpui-desktop 已在运行");
+        return Ok(());
+    }
+    let settings = settings::Settings::load();
+    cpui::run_in_background(
+        Options::new("cpui-desktop"),
+        desktop_app::DesktopApp::new(settings),
+    )
 }

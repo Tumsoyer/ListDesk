@@ -1,5 +1,6 @@
 //! CPUI 应用：常驻后台，首帧打开桌面覆盖窗口，绘制并转发桌面交互。
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
@@ -8,6 +9,7 @@ use cpui::{App, AppControl, Color, Font, Frame, Key, Rect, Sizing, Ui, Waker, Wi
 
 use crate::cover;
 use crate::layout::{self, Move};
+use crate::settings::Settings;
 use crate::shell_items::{self, ShellItem};
 
 const DOUBLE_CLICK: std::time::Duration = std::time::Duration::from_millis(500);
@@ -24,15 +26,16 @@ pub struct DesktopApp {
     pending_click: Option<(f32, f32)>,
     pending_keys: Vec<Key>,
     pending_text: String,
+    pending_drops: Vec<PathBuf>,
     last_click: Option<(usize, Instant)>,
-    write_enabled: bool,
+    settings: Settings,
     waker: Option<Waker>,
     notified: bool,
     want_focus: bool,
 }
 
 impl DesktopApp {
-    pub fn new() -> Self {
+    pub fn new(settings: Settings) -> Self {
         Self {
             started: false,
             stop: Arc::new(AtomicBool::new(false)),
@@ -44,8 +47,9 @@ impl DesktopApp {
             pending_click: None,
             pending_keys: Vec::new(),
             pending_text: String::new(),
+            pending_drops: Vec::new(),
             last_click: None,
-            write_enabled: std::env::var_os("CPUIDESKTOP_ENABLE_WRITE").is_some(),
+            settings,
             waker: None,
             notified: false,
             want_focus: false,
@@ -79,13 +83,23 @@ impl DesktopApp {
         let Some((index, name)) = self.renaming.take() else {
             return;
         };
-        if !self.write_enabled || name.trim().is_empty() {
+        if !self.settings.write || name.trim().is_empty() {
             return;
         }
         if let Some(item) = self.items.get(index) {
             let _ = shell_items::rename(item, name.trim());
         }
         self.refresh();
+    }
+
+    fn process_drops(&mut self) {
+        let paths = std::mem::take(&mut self.pending_drops);
+        if paths.is_empty() || !self.settings.write {
+            return;
+        }
+        if shell_items::drop_files(&paths).is_ok() {
+            self.refresh();
+        }
     }
 
     fn process_input(&mut self) {
@@ -139,7 +153,7 @@ impl DesktopApp {
                 }
                 Key::Enter => self.open_selected(),
                 Key::F2 => {
-                    if self.write_enabled
+                    if self.settings.write
                         && let Some(index) = self.selected
                         && let Some(item) = self.items.get(index)
                     {
@@ -165,12 +179,6 @@ impl DesktopApp {
     }
 }
 
-impl Default for DesktopApp {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl App for DesktopApp {
     fn ui(&mut self, ui: &mut Ui<'_>) {
         let size = ui.window_size();
@@ -187,11 +195,17 @@ impl App for DesktopApp {
             }
         }
         self.pending_keys.extend(input.keys.iter().copied());
+        if !input.dropped.is_empty() {
+            self.pending_drops.extend(input.dropped.iter().cloned());
+        }
         if !input.text.is_empty() {
             self.pending_text.push_str(&input.text);
         }
         if !self.notified
-            && (self.pending_click.is_some() || !self.pending_keys.is_empty() || !self.pending_text.is_empty())
+            && (self.pending_click.is_some()
+                || !self.pending_keys.is_empty()
+                || !self.pending_text.is_empty()
+                || !self.pending_drops.is_empty())
         {
             if let Some(waker) = &self.waker {
                 waker.wake();
@@ -248,17 +262,18 @@ impl App for DesktopApp {
             self.waker = Some(app.waker());
         }
         self.notified = false;
-        let just_opened = !self.started;
+        let just_opened = !self.started && self.settings.takeover;
         if just_opened {
             self.started = true;
             app.open_window(Window::MAIN, cover::options());
             let stop = Arc::clone(&self.stop);
             std::thread::spawn(move || cover::attach_and_watch(stop));
             self.refresh();
-        } else {
+        } else if self.started {
+            self.process_drops();
             self.process_input();
         }
-        if !just_opened && app.windows().is_empty() {
+        if self.settings.takeover && !just_opened && app.windows().is_empty() {
             app.quit();
         }
     }

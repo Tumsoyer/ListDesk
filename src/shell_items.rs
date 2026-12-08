@@ -177,6 +177,43 @@ pub fn open(item: &ShellItem, hwnd: HWND) {
     }
 }
 
+/// 把拖入桌面的文件复制进桌面目录；同名时追加序号。
+pub fn drop_files(paths: &[PathBuf]) -> std::io::Result<Vec<PathBuf>> {
+    let Some(dir) = desktop_dir() else {
+        return Ok(Vec::new());
+    };
+    let mut copied = Vec::new();
+    for path in paths.iter().filter(|path| path.is_file()) {
+        let name = path.file_name().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "拖入项没有文件名")
+        })?;
+        let target = unique_path(&dir.join(name));
+        std::fs::copy(path, &target)?;
+        copied.push(target);
+    }
+    Ok(copied)
+}
+
+fn unique_path(path: &Path) -> PathBuf {
+    if !path.exists() {
+        return path.to_path_buf();
+    }
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let extension = path.extension().map(|ext| ext.to_string_lossy().into_owned());
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    for number in 2..1000 {
+        let name = match &extension {
+            Some(ext) => format!("{stem} ({number}).{ext}"),
+            None => format!("{stem} ({number})"),
+        };
+        let candidate = parent.join(name);
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    path.to_path_buf()
+}
+
 /// 重命名一项。默认只读开关由调用方检查。
 pub fn rename(item: &ShellItem, new_name: &str) -> std::io::Result<()> {
     let parent = item.path.parent().ok_or_else(|| {
