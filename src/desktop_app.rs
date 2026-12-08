@@ -44,6 +44,57 @@ fn action_log(message: &str) {
     }
 }
 
+/// 字符下标转字节下标；越界时取字符串末尾。
+fn byte_at(text: &str, index: usize) -> usize {
+    text.char_indices()
+        .nth(index)
+        .map_or(text.len(), |(byte, _)| byte)
+}
+
+fn char_slice(text: &str, from: usize, to: usize) -> &str {
+    &text[byte_at(text, from)..byte_at(text, to)]
+}
+
+/// 重命名时默认选中的长度：文件夹选整个名字，文件只选最后一个扩展名之前的主名。
+fn rename_base_len(name: &str, is_dir: bool) -> usize {
+    let total = name.chars().count();
+    if is_dir {
+        return total;
+    }
+    match name.rfind('.') {
+        Some(byte) if byte > 0 && byte + 1 < name.len() => name[..byte].chars().count(),
+        _ => total,
+    }
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+fn word_left(name: &str, caret: usize) -> usize {
+    let chars: Vec<char> = name.chars().collect();
+    let mut index = caret.min(chars.len());
+    while index > 0 && !is_word_char(chars[index - 1]) {
+        index -= 1;
+    }
+    while index > 0 && is_word_char(chars[index - 1]) {
+        index -= 1;
+    }
+    index
+}
+
+fn word_right(name: &str, caret: usize) -> usize {
+    let chars: Vec<char> = name.chars().collect();
+    let mut index = caret.min(chars.len());
+    while index < chars.len() && !is_word_char(chars[index]) {
+        index += 1;
+    }
+    while index < chars.len() && is_word_char(chars[index]) {
+        index += 1;
+    }
+    index
+}
+
 pub struct DesktopApp {
     started: bool,
     stop: Arc<AtomicBool>,
@@ -54,12 +105,15 @@ pub struct DesktopApp {
     renaming: Option<(usize, String)>,
     pending_click: Option<(f32, f32)>,
     pending_right_click: Option<(f32, f32)>,
-    pending_keys: Vec<Key>,
+    pending_keys: Vec<(Key, bool)>,
     pending_text: String,
     pending_drops: Vec<PathBuf>,
     pending_paste: bool,
     preedit: String,
-    rename_select_all: bool,
+    rename_caret: usize,
+    rename_anchor: usize,
+    rename_epoch: Instant,
+    rename_blink: Arc<std::sync::atomic::AtomicU64>,
     cut_path: Option<PathBuf>,
     pending_menu: Option<(PathBuf, bool)>,
     last_click: Option<(usize, Instant)>,
@@ -92,7 +146,10 @@ impl DesktopApp {
             pending_drops: Vec::new(),
             pending_paste: false,
             preedit: String::new(),
-            rename_select_all: false,
+            rename_caret: 0,
+            rename_anchor: 0,
+            rename_epoch: Instant::now(),
+            rename_blink: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             cut_path: None,
             pending_menu: None,
             last_click: None,
@@ -129,6 +186,7 @@ impl DesktopApp {
         self.items = shell_items::load();
         self.selected = None;
         self.renaming = None;
+        self.stop_blink();
         self.relayout();
     }
 
@@ -140,14 +198,18 @@ impl DesktopApp {
             && let Some(item) = self.items.get(index)
         {
             action_log(&format!("rename_start index={index} name={}", item.name));
+            let caret = rename_base_len(&item.name, item.is_dir);
             self.renaming = Some((index, item.name.clone()));
-            // 与资源管理器一致：首次输入直接替换旧名字。
-            self.rename_select_all = true;
+            // 与资源管理器一致：文件先选中主名（不含扩展名），文件夹选中整个名字。
+            self.rename_anchor = 0;
+            self.rename_caret = caret;
+            self.rename_epoch = Instant::now();
+            self.start_blink();
         }
     }
 
     fn commit_rename(&mut self) {
-        self.rename_select_all = false;
+        self.stop_blink();
         let Some((index, name)) = self.renaming.take() else {
             return;
         };
@@ -158,10 +220,123 @@ impl DesktopApp {
         if let Some(item) = self.items.get(index) {
             match shell_items::rename(item, name.trim()) {
                 Ok(()) => action_log(&format!("rename_ok name={}", name.trim())),
-                Err(error) => action_log(&format!("rename_fail name={} error={error}", name.trim())),
+                Err(error) => {
+                    action_log(&format!("rename_fail name={} error={error}", name.trim()))
+                }
             }
         }
         self.refresh();
+    }
+
+    /// 光标每 530ms 闪一次；重命名期间由后台线程按需唤醒重绘。
+    fn start_blink(&mut self) {
+        let Some(waker) = self.waker.clone() else {
+            return;
+        };
+        let generation = self
+            .rename_blink
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            + 1;
+        let blink = Arc::clone(&self.rename_blink);
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(90));
+                if blink.load(std::sync::atomic::Ordering::Acquire) != generation {
+                    return;
+                }
+                waker.wake();
+            }
+        });
+    }
+
+    fn stop_blink(&mut self) {
+        self.rename_blink
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    fn rename_selection(&self) -> (usize, usize) {
+        (
+            self.rename_caret.min(self.rename_anchor),
+            self.rename_caret.max(self.rename_anchor),
+        )
+    }
+
+    fn rename_replace(&mut self, name: &mut String, text: &str) {
+        let (start, end) = self.rename_selection();
+        let start_byte = byte_at(name, start);
+        let end_byte = byte_at(name, end);
+        name.replace_range(start_byte..end_byte, text);
+        let caret = start + text.chars().count();
+        self.rename_caret = caret;
+        self.rename_anchor = caret;
+        self.rename_epoch = Instant::now();
+    }
+
+    fn rename_delete(&mut self, name: &mut String, forward: bool) {
+        let (mut start, mut end) = self.rename_selection();
+        if start == end {
+            if forward {
+                end = (start + 1).min(name.chars().count());
+            } else if start > 0 {
+                start -= 1;
+            }
+        }
+        if start == end {
+            return;
+        }
+        let start_byte = byte_at(name, start);
+        let end_byte = byte_at(name, end);
+        name.replace_range(start_byte..end_byte, "");
+        self.rename_caret = start;
+        self.rename_anchor = start;
+        self.rename_epoch = Instant::now();
+    }
+
+    fn rename_move(&mut self, name: &str, key: Key, shift: bool) {
+        let len = name.chars().count();
+        let (selection_start, selection_end) = self.rename_selection();
+        let has_selection = selection_start != selection_end;
+        let mut caret = self.rename_caret.min(len);
+        match key {
+            Key::Left => {
+                caret = if has_selection && !shift {
+                    selection_start
+                } else {
+                    caret.saturating_sub(1)
+                };
+            }
+            Key::Right => {
+                caret = if has_selection && !shift {
+                    selection_end
+                } else {
+                    (caret + 1).min(len)
+                };
+            }
+            Key::WordLeft => caret = word_left(name, caret),
+            Key::WordRight => caret = word_right(name, caret),
+            Key::Home => caret = 0,
+            Key::End => caret = len,
+            _ => {}
+        }
+        self.rename_caret = caret;
+        if !shift {
+            self.rename_anchor = caret;
+        }
+        self.rename_epoch = Instant::now();
+    }
+
+    /// 点在重命名框内时定位光标，不提交也不重新选中图标。
+    fn rename_caret_at(&self, point: (f32, f32)) -> Option<usize> {
+        let (index, name) = self.renaming.as_ref()?;
+        let tile = self.tiles.iter().find(|tile| tile.index == *index)?;
+        let width =
+            ((name.chars().count() + self.preedit.chars().count()) as f32 * 8.0 + 18.0).max(72.0);
+        let left = tile.x + 22.0;
+        if point.0 < left || point.0 > left + width || point.1 < tile.y || point.1 > tile.y + 20.0 {
+            return None;
+        }
+        let caret = ((point.0 - (left + 3.0)) / 8.0).round().max(0.0) as usize;
+        Some(caret.min(name.chars().count()))
     }
 
     fn process_drops(&mut self) {
@@ -262,29 +437,38 @@ impl DesktopApp {
             self.paste();
         }
         if let Some(point) = self.pending_click.take() {
-            let was_renaming = self.renaming.is_some();
-            if was_renaming {
-                self.commit_rename();
-            }
-            let hit = layout::hit_test(&self.tiles, point);
-            let was_selected = hit.is_some() && self.selected == hit;
-            self.selected = hit;
-            // 点在图标上要让桌面拿到键盘，F2 / 方向键才可用。
-            self.want_focus |= hit.is_some();
-            let now = Instant::now();
-            let double = hit.is_some()
-                && self
-                    .last_click
-                    .is_some_and(|(index, at)| Some(index) == hit && now.duration_since(at) < DOUBLE_CLICK);
-            if double {
-                self.open_selected();
+            if let Some(caret) = self.rename_caret_at(point) {
+                // 点在重命名框中：像原生输入框一样定位光标，不提交也不重选图标。
+                self.rename_caret = caret;
+                self.rename_anchor = caret;
+                self.rename_epoch = Instant::now();
+                self.want_focus = true;
                 self.last_click = None;
             } else {
-                // 已选中项上再单击一次（慢双击）进入重命名。
-                if was_selected && !was_renaming {
-                    self.start_rename();
+                let was_renaming = self.renaming.is_some();
+                if was_renaming {
+                    self.commit_rename();
                 }
-                self.last_click = hit.map(|index| (index, now));
+                let hit = layout::hit_test(&self.tiles, point);
+                let was_selected = hit.is_some() && self.selected == hit;
+                self.selected = hit;
+                // 点在图标上要让桌面拿到键盘，F2 / 方向键才可用。
+                self.want_focus |= hit.is_some();
+                let now = Instant::now();
+                let double = hit.is_some()
+                    && self.last_click.is_some_and(|(index, at)| {
+                        Some(index) == hit && now.duration_since(at) < DOUBLE_CLICK
+                    });
+                if double {
+                    self.open_selected();
+                    self.last_click = None;
+                } else {
+                    // 已选中项上再单击一次（慢双击）进入重命名。
+                    if was_selected && !was_renaming {
+                        self.start_rename();
+                    }
+                    self.last_click = hit.map(|index| (index, now));
+                }
             }
         }
 
@@ -307,39 +491,51 @@ impl DesktopApp {
 
         let keys = std::mem::take(&mut self.pending_keys);
         let text = std::mem::take(&mut self.pending_text);
-        if let Some((_, name)) = &mut self.renaming {
+        if let Some((index, mut name)) = self.renaming.take() {
             if !text.is_empty() {
-                if self.rename_select_all {
-                    name.clear();
-                    self.rename_select_all = false;
-                }
-                name.push_str(&text);
+                self.rename_replace(&mut name, &text);
             }
-        }
-        for key in keys {
-            if let Some((_, name)) = &mut self.renaming {
+            let mut keep = true;
+            let mut commit = false;
+            for (key, shift) in keys {
                 match key {
                     Key::Escape => {
-                        self.renaming = None;
-                        self.rename_select_all = false;
+                        keep = false;
+                        self.stop_blink();
+                        break;
                     }
-                    Key::Enter => self.commit_rename(),
-                    Key::Backspace => {
-                        if self.rename_select_all {
-                            name.clear();
-                            self.rename_select_all = false;
-                        } else {
-                            name.pop();
-                        }
+                    Key::Enter => {
+                        keep = false;
+                        commit = true;
+                        break;
+                    }
+                    Key::Backspace => self.rename_delete(&mut name, false),
+                    Key::Delete => self.rename_delete(&mut name, true),
+                    Key::Left
+                    | Key::Right
+                    | Key::WordLeft
+                    | Key::WordRight
+                    | Key::Home
+                    | Key::End => {
+                        self.rename_move(&name, key, shift);
                     }
                     Key::SelectAll => {
-                        name.clear();
-                        self.rename_select_all = false;
+                        self.rename_anchor = 0;
+                        self.rename_caret = name.chars().count();
+                        self.rename_epoch = Instant::now();
                     }
                     _ => {}
                 }
-                continue;
             }
+            if commit {
+                self.renaming = Some((index, name));
+                self.commit_rename();
+            } else if keep {
+                self.renaming = Some((index, name));
+            }
+            return;
+        }
+        for (key, _) in keys {
             match key {
                 Key::Left | Key::Right | Key::Up | Key::Down => {
                     let move_key = match key {
@@ -355,7 +551,12 @@ impl DesktopApp {
                         .take_while(|tile| tile.index == 0 || tile.x == self.tiles[0].x)
                         .count()
                         .max(1);
-                    self.selected = Some(layout::move_index(current, rows, self.items.len(), move_key));
+                    self.selected = Some(layout::move_index(
+                        current,
+                        rows,
+                        self.items.len(),
+                        move_key,
+                    ));
                 }
                 Key::Enter => self.open_selected(),
                 Key::Copy => self.copy_selected(false),
@@ -401,7 +602,8 @@ impl App for DesktopApp {
                 self.pending_right_click = Some(pointer);
             }
         }
-        self.pending_keys.extend(input.keys.iter().copied());
+        self.pending_keys
+            .extend(input.keys.iter().map(|key| (*key, input.shift)));
         if input.shortcuts.iter().any(|shortcut| {
             matches!(shortcut.key, KeyCode::Char('v' | 'V'))
                 && (shortcut.mods.ctrl || shortcut.mods.cmd)
@@ -442,10 +644,15 @@ impl App for DesktopApp {
                 .custom_area(RENAME_TAG, Sizing::FILL, Sizing::FILL)
                 .ime()
                 .response();
-            if let Some((index, _)) = &self.renaming
+            if let Some((index, name)) = &self.renaming
                 && let Some(tile) = self.tiles.iter().find(|tile| tile.index == *index)
             {
-                ui.set_ime_caret(&area, Rect::new(tile.x + 22.0, tile.y + 2.0, 1.0, 16.0));
+                let caret = self.rename_caret.min(name.chars().count());
+                let offset = 3.0 + (caret + self.preedit.chars().count()) as f32 * 8.0;
+                ui.set_ime_caret(
+                    &area,
+                    Rect::new(tile.x + 22.0 + offset, tile.y + 2.0, 1.0, 16.0),
+                );
             }
         });
         if self.pending_menu.is_some()
@@ -492,13 +699,26 @@ impl App for DesktopApp {
             } else {
                 Color::hex(0x000000).alpha(0.8)
             };
-            frame.text(font, (text_x + 1.0, baseline + 1.0), &item.name, shadow, clip);
+            frame.text(
+                font,
+                (text_x + 1.0, baseline + 1.0),
+                &item.name,
+                shadow,
+                clip,
+            );
             frame.text(font, (text_x, baseline), &item.name, ink, clip);
-            if self.renaming.as_ref().is_some_and(|(index, _)| *index == tile.index) {
+            if self
+                .renaming
+                .as_ref()
+                .is_some_and(|(index, _)| *index == tile.index)
+            {
                 let name = &self.renaming.as_ref().unwrap().1;
-                let width =
-                    (name.chars().count() + self.preedit.chars().count()) as f32 * 8.0 + 18.0;
-                let box_width = width.max(72.0);
+                let name_len = name.chars().count();
+                let caret = self.rename_caret.min(name_len);
+                let selection = self.rename_selection();
+                let selection = (selection.0.min(name_len), selection.1.min(name_len));
+                let preedit_len = self.preedit.chars().count();
+                let box_width = ((name_len + preedit_len) as f32 * 8.0 + 18.0).max(72.0);
                 let box_height = 20.0;
                 frame.rect(
                     Rect::new(text_x, tile.y, box_width, box_height),
@@ -515,22 +735,44 @@ impl App for DesktopApp {
                     Rect::new(text_x + box_width - 1.0, tile.y, 1.0, box_height),
                     border,
                 );
-                if self.rename_select_all && self.preedit.is_empty() {
-                    // 首次输入会替换旧名字，用蓝色底提示整段已选中。
+                // 与资源管理器一致：选中段蓝底白字。
+                if selection.0 != selection.1 {
                     frame.rect(
                         Rect::new(
-                            text_x + 3.0,
+                            text_x + 3.0 + selection.0 as f32 * 8.0,
                             tile.y + 2.0,
-                            name.chars().count() as f32 * 8.0,
+                            (selection.1 - selection.0) as f32 * 8.0,
                             17.0,
                         ),
-                        Color::hex(0xbfdbfe),
+                        border,
                     );
                 }
-                frame.text(font, (text_x + 3.0, baseline + 2.0), name, Color::hex(0x000000), clip);
-                if !self.preedit.is_empty() {
-                    let preedit_x = text_x + 3.0 + name.chars().count() as f32 * 8.0;
-                    let preedit_width = self.preedit.chars().count() as f32 * 8.0;
+                let draw_segment = |frame: &mut Frame<'_>, from: usize, to: usize, x: f32| {
+                    if from >= to {
+                        return;
+                    }
+                    frame.text(
+                        font,
+                        (x, baseline + 2.0),
+                        char_slice(name, from, to),
+                        Color::hex(0x000000),
+                        clip,
+                    );
+                    let selected_from = from.max(selection.0);
+                    let selected_to = to.min(selection.1);
+                    if selected_from < selected_to {
+                        frame.text(
+                            font,
+                            (x + (selected_from - from) as f32 * 8.0, baseline + 2.0),
+                            char_slice(name, selected_from, selected_to),
+                            Color::hex(0xffffff),
+                            clip,
+                        );
+                    }
+                };
+                draw_segment(frame, 0, caret, text_x + 3.0);
+                let preedit_x = text_x + 3.0 + caret as f32 * 8.0;
+                if preedit_len > 0 {
                     frame.text(
                         font,
                         (preedit_x, baseline + 2.0),
@@ -539,17 +781,23 @@ impl App for DesktopApp {
                         clip,
                     );
                     frame.rect(
-                        Rect::new(preedit_x, baseline + 13.0, preedit_width, 1.0),
+                        Rect::new(preedit_x, baseline + 13.0, preedit_len as f32 * 8.0, 1.0),
                         Color::hex(0x1d4ed8),
                     );
                 }
-                let caret_x = text_x
-                    + 3.0
-                    + (name.chars().count() + self.preedit.chars().count()) as f32 * 8.0;
-                frame.rect(
-                    Rect::new(caret_x, tile.y + 3.0, 2.0, 15.0),
-                    Color::hex(0x111827),
-                );
+                draw_segment(frame, caret, name_len, preedit_x + preedit_len as f32 * 8.0);
+                // 光标与原生一致：1px 竖线，约 530ms 闪一次，操作后立即显示。
+                if self.rename_epoch.elapsed().as_millis() / 530 % 2 == 0 {
+                    frame.rect(
+                        Rect::new(
+                            preedit_x + preedit_len as f32 * 8.0,
+                            tile.y + 3.0,
+                            1.0,
+                            15.0,
+                        ),
+                        Color::hex(0x111827),
+                    );
+                }
             }
         }
     }
@@ -627,5 +875,122 @@ impl Drop for DesktopApp {
     fn drop(&mut self) {
         self.stop.store(true, std::sync::atomic::Ordering::Release);
         tray::shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cpui::{Context, Offscreen, Theme};
+
+    fn app() -> DesktopApp {
+        let mut app = DesktopApp::new(Settings {
+            takeover: false,
+            write: true,
+        });
+        app.window_size = (420.0, 300.0);
+        app.items = vec![
+            ShellItem {
+                name: "test.txt".into(),
+                path: PathBuf::from("test.txt"),
+                is_dir: false,
+                icon: None,
+            },
+            ShellItem {
+                name: "folder.name".into(),
+                path: PathBuf::from("folder.name"),
+                is_dir: true,
+                icon: None,
+            },
+        ];
+        app.relayout();
+        app
+    }
+
+    fn pixel(target: &Offscreen, x: f32, y: f32) -> u32 {
+        let snapshot = target.snapshot();
+        snapshot.pixels[y as usize * snapshot.width as usize + x as usize] & 0x00ff_ffff
+    }
+
+    #[test]
+    fn rename_starts_with_the_base_name_selected() {
+        let mut app = app();
+        app.selected = Some(0);
+        app.start_rename();
+        assert_eq!(app.rename_selection(), (0, 4));
+        assert_eq!(app.renaming.as_ref().unwrap().1, "test.txt");
+
+        let (_, mut name) = app.renaming.take().unwrap();
+        app.rename_replace(&mut name, "new");
+        assert_eq!(name, "new.txt");
+        assert_eq!(app.rename_selection(), (3, 3));
+
+        // 文件夹没有扩展名，整个名字默认选中。
+        app.selected = Some(1);
+        app.start_rename();
+        assert_eq!(app.rename_selection(), (0, "folder.name".chars().count()));
+    }
+
+    #[test]
+    fn rename_edits_follow_the_caret_like_a_text_field() {
+        let mut app = app();
+        app.selected = Some(0);
+        app.start_rename();
+        let (_, mut name) = app.renaming.take().unwrap();
+
+        app.rename_move(&name, Key::Home, false);
+        assert_eq!(app.rename_selection(), (0, 0));
+        app.rename_delete(&mut name, true);
+        assert_eq!(name, "est.txt");
+        app.rename_delete(&mut name, false);
+        assert_eq!(name, "est.txt");
+
+        app.rename_move(&name, Key::End, false);
+        assert_eq!(app.rename_selection(), (7, 7));
+        app.rename_delete(&mut name, false);
+        assert_eq!(name, "est.tx");
+
+        // Shift + ← 扩展选区，随后输入替换选区。
+        app.rename_move(&name, Key::Left, true);
+        assert_eq!(app.rename_selection(), (5, 6));
+        app.rename_replace(&mut name, "X");
+        assert_eq!(name, "est.tX");
+        assert_eq!(app.rename_selection(), (6, 6));
+
+        // 点击输入框内定位光标。
+        app.renaming = Some((0, name));
+        let tile = app.tiles[0];
+        let point = (tile.x + 22.0 + 3.0 + 1.6 * 8.0, tile.y + 8.0);
+        assert_eq!(app.rename_caret_at(point), Some(2));
+        assert_eq!(app.rename_caret_at((tile.x + 900.0, tile.y + 8.0)), None);
+    }
+
+    #[test]
+    fn rename_draws_selection_and_blinking_caret() {
+        let mut app = app();
+        app.selected = Some(0);
+        app.start_rename();
+        app.rename_epoch = Instant::now();
+
+        let tile = app.tiles[0];
+        let left = tile.x + 22.0 + 3.0;
+        let selected_x = left + 4.0;
+        let caret_x = left + 4.0 * 8.0;
+        let box_x = left + 6.0 * 8.0;
+        let y = tile.y + 4.0;
+
+        let mut target = Offscreen::new(420.0, 300.0, 1.0).unwrap();
+        let mut ctx = Context::new(Theme::dark());
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(pixel(&target, selected_x, y), 0x2563eb);
+        assert_eq!(pixel(&target, caret_x, y), 0x111827);
+        assert_eq!(pixel(&target, box_x, y), 0xffffff);
+
+        // 半个周期后光标隐藏，选区仍在。
+        app.rename_epoch = Instant::now() - std::time::Duration::from_millis(600);
+        target.invalidate();
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(pixel(&target, caret_x, y), 0xffffff);
+        assert_eq!(pixel(&target, selected_x, y), 0x2563eb);
     }
 }
