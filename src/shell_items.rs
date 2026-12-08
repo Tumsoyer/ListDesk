@@ -545,6 +545,16 @@ pub fn drop_files(paths: &[PathBuf]) -> std::io::Result<Vec<PathBuf>> {
     Ok(copied)
 }
 
+/// 在桌面创建「新建文件夹」，同名时追加序号。
+pub fn new_folder() -> std::io::Result<PathBuf> {
+    let dir = desktop_dir().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::NotFound, "找不到桌面目录")
+    })?;
+    let path = unique_path(&dir.join("新建文件夹"));
+    std::fs::create_dir(&path)?;
+    Ok(path)
+}
+
 fn unique_path(path: &Path) -> PathBuf {
     if !path.exists() {
         return path.to_path_buf();

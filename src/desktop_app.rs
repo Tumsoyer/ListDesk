@@ -474,6 +474,17 @@ impl DesktopApp {
                 }
             }
             Action::Quit => self.quit.store(true, std::sync::atomic::Ordering::Release),
+            Action::NewFolder => {
+                if self.settings.write {
+                    match shell_items::new_folder() {
+                        Ok(path) => action_log(&format!("new_folder_ok path={}", path.display())),
+                        Err(error) => {
+                            action_log(&format!("new_folder_fail error={error}"));
+                        }
+                    }
+                    self.refresh();
+                }
+            }
             Action::SetIconSize(size) => {
                 if self.settings.icon_size != size {
                     self.settings.icon_size = size;
