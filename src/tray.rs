@@ -225,19 +225,11 @@ fn show_menu(hwnd: HWND) {
     let showing_hidden = HIDDEN
         .get()
         .is_some_and(|flag| flag.load(Ordering::Acquire));
-    // 用与桌面右键相同的自绘项，勾选状态由前缀表达；行高比原生菜单略高。
+    // 与桌面右键相同：原生样式、勾选栏与略高的行高。
     let font = ctxmenu::begin_menu();
     let owner_menu = windows::Win32::UI::WindowsAndMessaging::HMENU(menu);
-    ctxmenu::append_item(
-        owner_menu,
-        CMD_WRITE,
-        &ctxmenu::checked_label(writable, "允许修改桌面项"),
-    );
-    ctxmenu::append_item(
-        owner_menu,
-        CMD_HIDDEN,
-        &ctxmenu::checked_label(showing_hidden, "显示隐藏文件"),
-    );
+    ctxmenu::append_checked_item(owner_menu, CMD_WRITE, "允许修改桌面项", writable);
+    ctxmenu::append_checked_item(owner_menu, CMD_HIDDEN, "显示隐藏文件", showing_hidden);
     ctxmenu::append_separator(owner_menu);
     ctxmenu::append_item(owner_menu, CMD_REPAIR, "修复桌面层级");
     ctxmenu::append_item(owner_menu, CMD_QUIT, "退出");

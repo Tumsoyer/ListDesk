@@ -293,8 +293,7 @@ fn append_size_menu(menu: HMENU, current: IconSize) {
         (CMD_SIZE_MEDIUM, IconSize::Medium, "中（24px）"),
         (CMD_SIZE_LARGE, IconSize::Large, "大（32px）"),
     ] {
-        let label = checked_label(size == current, text);
-        append_item(sub, command, &label);
+        append_checked_item(sub, command, text, size == current);
     }
     append_popup(menu, sub, "图标大小");
 }
@@ -312,42 +311,34 @@ fn append_sort_menu(menu: HMENU, sort: SortKey, descending: bool) {
         (CMD_SORT_KIND, SortKey::Kind, "类型"),
         (CMD_SORT_MODIFIED, SortKey::Modified, "修改日期"),
     ] {
-        let label = checked_label(key == sort, text);
-        append_item(sub, command, &label);
+        append_checked_item(sub, command, text, key == sort);
     }
     append_separator(sub);
     for (command, wanted, text) in [
         (CMD_SORT_ASC, false, "升序"),
         (CMD_SORT_DESC, true, "降序"),
     ] {
-        let label = checked_label(wanted == descending, text);
-        append_item(sub, command, &label);
+        append_checked_item(sub, command, text, wanted == descending);
     }
     append_popup(menu, sub, "排序方式");
 }
 
-/// 菜单去掉勾选栏后，用等宽的文本前缀表达勾选状态。
-pub fn checked_label(checked: bool, text: &str) -> String {
-    if checked {
-        format!("✓ {text}")
-    } else {
-        format!("   {text}")
-    }
-}
-
-/// 菜单沿用系统菜单字体，只把每一行调高一点。
-const MENU_LEFT_PAD: f32 = 9.0;
+/// 菜单恢复原生样式：左侧保留勾选栏，仅行高略高。
+const MENU_LEFT_PAD: f32 = 30.0;
 /// 普通项的右侧留白。
-const MENU_RIGHT_PAD: f32 = 8.0;
+const MENU_RIGHT_PAD: f32 = 10.0;
 /// 子菜单项右侧额外给箭头留出的宽度。
 const MENU_ARROW_PAD: f32 = 20.0;
+/// 勾选标记距菜单左边缘的位置。
+const MENU_CHECK_PAD: f32 = 9.0;
 /// 行高在原生菜单基础上额外增加的高度。
-const MENU_ROW_EXTRA: f32 = 10.0;
+const MENU_ROW_EXTRA: f32 = 13.0;
 
 /// 一个自绘菜单项。原生菜单只携带一个整数，这里按下标保存文案。
 struct OwnerItem {
     text: String,
     submenu: bool,
+    checked: bool,
     /// 子菜单句柄；子菜单项的数据可能以句柄形式回到绘制消息。
     handle: isize,
 }
@@ -387,7 +378,7 @@ pub fn handle_owner_draw(msg: u32, _wparam: usize, lparam: isize) -> Option<isiz
 }
 
 /// 取菜单项文案；`data` 通常是下标 + 1，子菜单项也可能是子菜单句柄。
-fn item_at(data: usize) -> Option<(String, bool)> {
+fn item_at(data: usize) -> Option<(String, bool, bool)> {
     if data == 0 {
         return None;
     }
@@ -395,22 +386,23 @@ fn item_at(data: usize) -> Option<(String, bool)> {
         let items = items.borrow();
         if data <= items.len() {
             let item = &items[data - 1];
-            return Some((item.text.clone(), item.submenu));
+            return Some((item.text.clone(), item.submenu, item.checked));
         }
         items
             .iter()
             .find(|item| item.handle == data as isize)
-            .map(|item| (item.text.clone(), item.submenu))
+            .map(|item| (item.text.clone(), item.submenu, item.checked))
     })
 }
 
 /// 记录文案并返回其在菜单数据里的下标 + 1。
-fn push_item(text: &str, submenu: bool, handle: isize) -> usize {
+fn push_item(text: &str, submenu: bool, checked: bool, handle: isize) -> usize {
     OWNER_ITEMS.with(|items| {
         let mut items = items.borrow_mut();
         items.push(OwnerItem {
             text: text.to_owned(),
             submenu,
+            checked,
             handle,
         });
         items.len()
@@ -479,9 +471,18 @@ pub fn finish_menu(font: Option<HFONT>) {
     }
 }
 
-/// 自绘菜单项，不再使用原生勾选栏，文字直接贴近左边缘。
+/// 自绘菜单项；保留原生勾选栏的占位，勾选标记另行绘制。
 pub fn append_item(menu: HMENU, command: usize, text: &str) {
-    let data = push_item(text, false, 0);
+    append_menu_item(menu, command, text, false);
+}
+
+/// 带勾选状态的菜单项，勾选标记画在原生勾选栏里。
+pub fn append_checked_item(menu: HMENU, command: usize, text: &str, checked: bool) {
+    append_menu_item(menu, command, text, checked);
+}
+
+fn append_menu_item(menu: HMENU, command: usize, text: &str, checked: bool) {
+    let data = push_item(text, false, checked, 0);
     // SAFETY: menu 有效；data 是自绘项的数据，文案与字体由本模块绘制。
     unsafe {
         let _ = AppendMenuW(menu, MF_OWNERDRAW, command, PCWSTR(data as *const u16));
@@ -496,7 +497,7 @@ pub fn append_separator(menu: HMENU) {
 }
 
 fn append_popup(menu: HMENU, sub: HMENU, text: &str) {
-    let data = push_item(text, true, sub.0 as isize);
+    let data = push_item(text, true, false, sub.0 as isize);
     // SAFETY: menu 与 sub 都有效；sub 交给父菜单管理生命周期。
     unsafe {
         let _ = AppendMenuW(
@@ -510,7 +511,7 @@ fn append_popup(menu: HMENU, sub: HMENU, text: &str) {
 
 /// 按文字宽度估算菜单项尺寸：字号与系统菜单一致，仅行高略高一点。
 fn measure_item(item: &mut MEASUREITEMSTRUCT) {
-    let Some((text, submenu)) = item_at(item.itemData) else {
+    let Some((text, submenu, _checked)) = item_at(item.itemData) else {
         return;
     };
     let scale = crate::cover::dpi_scale();
@@ -551,7 +552,7 @@ fn measure_item(item: &mut MEASUREITEMSTRUCT) {
 
 /// 绘制一个菜单项：选中时用高亮底色，子菜单在右侧画箭头。
 fn draw_item(item: &DRAWITEMSTRUCT) {
-    let Some((text, submenu)) = item_at(item.itemData) else {
+    let Some((text, submenu, checked)) = item_at(item.itemData) else {
         return;
     };
     let scale = crate::cover::dpi_scale();
@@ -586,6 +587,19 @@ fn draw_item(item: &DRAWITEMSTRUCT) {
         rect.right -= pad(if submenu { MENU_ARROW_PAD } else { MENU_RIGHT_PAD });
         let mut units: Vec<u16> = text.encode_utf16().collect();
         let _ = DrawTextW(hdc, &mut units, &mut rect, DT_SINGLELINE | DT_VCENTER | DT_LEFT);
+        if checked {
+            // 勾选栏里的对勾与原生位置一致。
+            let mut mark: Vec<u16> = "✓".encode_utf16().collect();
+            let mut mark_rect = item.rcItem;
+            mark_rect.left += pad(MENU_CHECK_PAD);
+            mark_rect.right = mark_rect.left + pad(16.0);
+            let _ = DrawTextW(
+                hdc,
+                &mut mark,
+                &mut mark_rect,
+                DT_SINGLELINE | DT_VCENTER | DT_LEFT,
+            );
+        }
         if submenu {
             let mut arrow: Vec<u16> = "›".encode_utf16().collect();
             let mut arrow_rect = item.rcItem;
