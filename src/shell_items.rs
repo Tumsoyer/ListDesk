@@ -12,7 +12,7 @@ use windows::Win32::UI::Controls::IImageList;
 use windows::Win32::UI::Shell::Common::{ITEMIDLIST, STRRET};
 use windows::Win32::UI::Shell::{
     IShellFolder, SHCONTF_FOLDERS, SHCONTF_NONFOLDERS, SHGDN_FORPARSING, SHGDN_NORMAL,
-    SHGetDesktopFolder, SHGetImageList, SHIL_EXTRALARGE, StrRetToBufW,
+    SHGetDesktopFolder, SHGetImageList, SHIL_EXTRALARGE, SHIL_LARGE, SHIL_SMALL, StrRetToBufW,
 };
 use windows_sys::Win32::Foundation::{ERROR_SUCCESS, HANDLE, HWND};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -23,8 +23,8 @@ use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows_sys::Win32::UI::Shell::{
     FOLDERID_Desktop, FOLDERID_PublicDesktop, SHFILEINFOW, SHGFI_DISPLAYNAME, SHGFI_ICON,
-    SHGFI_LARGEICON, SHGFI_PIDL, SHGFI_SYSICONINDEX, SHGetFileInfoW, SHGetKnownFolderPath,
-    SHParseDisplayName, ShellExecuteW,
+    SHGFI_LARGEICON, SHGFI_PIDL, SHGFI_SMALLICON, SHGFI_SYSICONINDEX, SHGetFileInfoW,
+    SHGetKnownFolderPath, SHParseDisplayName, ShellExecuteW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DI_NORMAL, DestroyIcon, DrawIconEx, HICON, SW_SHOWNORMAL,
@@ -37,9 +37,6 @@ pub struct ShellItem {
     pub is_dir: bool,
     pub icon: Option<(u32, u32, Vec<u8>)>,
 }
-
-/// 与资源管理器桌面默认大图标一致的尺寸。
-const ICON_SIZE: u32 = 48;
 
 /// 当前用户与公共桌面的目录列表，用于文件监视。
 pub fn desktop_dirs() -> Vec<PathBuf> {
@@ -81,20 +78,21 @@ fn known_folder(id: &windows_sys::core::GUID) -> Option<PathBuf> {
 }
 
 /// 枚举桌面命名空间：用户桌面、公共桌面与「此电脑 / 网络 / 回收站」等虚拟项一次取全。
-pub fn load() -> Vec<ShellItem> {
+/// `icon_size` 为列表当前档位的图标边长，重新枚举即可换一套图标。
+pub fn load(icon_size: u32) -> Vec<ShellItem> {
     // SAFETY: COM 只在本函数内成对初始化；枚举出的 PIDL 逐个释放。
     let mut items = unsafe {
         let initialized = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
-        let items = enumerate_desktop();
+        let items = enumerate_desktop(icon_size);
         if initialized {
             CoUninitialize();
         }
         items
     };
     if items.is_empty() {
-        items = load_folders();
+        items = load_folders(icon_size);
     }
-    add_virtual_items(&mut items);
+    add_virtual_items(&mut items, icon_size);
     items.sort_by(|a, b| {
         b.is_dir
             .cmp(&a.is_dir)
@@ -104,7 +102,7 @@ pub fn load() -> Vec<ShellItem> {
 }
 
 /// 桌面视图会额外注入「此电脑 / 网络 / 回收站」；IShellFolder 枚举不到它们，按桌面图标设置补齐。
-fn add_virtual_items(items: &mut Vec<ShellItem>) {
+fn add_virtual_items(items: &mut Vec<ShellItem>, icon_size: u32) {
     for clsid in [
         "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}",
         "::{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}",
@@ -114,7 +112,7 @@ fn add_virtual_items(items: &mut Vec<ShellItem>) {
         if items.iter().any(|item| item.path == path) || hidden_on_desktop(clsid) {
             continue;
         }
-        if let Some(item) = virtual_item(clsid) {
+        if let Some(item) = virtual_item(clsid, icon_size) {
             items.push(item);
         }
     }
@@ -143,7 +141,7 @@ fn hidden_on_desktop(clsid: &str) -> bool {
     status == ERROR_SUCCESS && data == 1
 }
 
-fn virtual_item(clsid: &str) -> Option<ShellItem> {
+fn virtual_item(clsid: &str, icon_size: u32) -> Option<ShellItem> {
     let name = wide(Path::new(clsid));
     let mut pidl: *mut windows_sys::Win32::UI::Shell::Common::ITEMIDLIST = ptr::null_mut();
     // SAFETY: clsid 以 NUL 结尾；pidl 由 shell 分配，读完释放。
@@ -170,7 +168,7 @@ fn virtual_item(clsid: &str) -> Option<ShellItem> {
             SHGFI_PIDL | SHGFI_DISPLAYNAME,
         )
     };
-    let icon = icon_rgba_pidl(pidl.cast(), ICON_SIZE);
+    let icon = icon_rgba_pidl(pidl.cast(), icon_size);
     let len = info
         .szDisplayName
         .iter()
@@ -193,7 +191,7 @@ fn virtual_item(clsid: &str) -> Option<ShellItem> {
     })
 }
 
-unsafe fn enumerate_desktop() -> Vec<ShellItem> {
+unsafe fn enumerate_desktop(icon_size: u32) -> Vec<ShellItem> {
     // SAFETY: 调用方保证 COM 已初始化；所有 shell 指针都在本轮释放。
     let Ok(desktop) = (unsafe { SHGetDesktopFolder() }) else {
         return Vec::new();
@@ -224,7 +222,7 @@ unsafe fn enumerate_desktop() -> Vec<ShellItem> {
             break;
         }
         // SAFETY: pidl 属于 desktop，read_item 内部只读。
-        let item = unsafe { read_item(&desktop, pidl) };
+        let item = unsafe { read_item(&desktop, pidl, icon_size) };
         // SAFETY: PIDL 由 IEnumIDList 分配，读完由调用方释放。
         unsafe {
             CoTaskMemFree(pidl as *const c_void);
@@ -241,7 +239,7 @@ unsafe fn enumerate_desktop() -> Vec<ShellItem> {
     items
 }
 
-unsafe fn read_item(desktop: &IShellFolder, pidl: *mut ITEMIDLIST) -> Option<ShellItem> {
+unsafe fn read_item(desktop: &IShellFolder, pidl: *mut ITEMIDLIST, icon_size: u32) -> Option<ShellItem> {
     // SAFETY: 调用方保证 pidl 在本次调用期间有效。
     let name = unsafe { display_name(desktop, pidl, SHGDN_NORMAL, 260)? };
     let parsing = unsafe { display_name(desktop, pidl, SHGDN_FORPARSING, 1024)? };
@@ -251,7 +249,7 @@ unsafe fn read_item(desktop: &IShellFolder, pidl: *mut ITEMIDLIST) -> Option<She
         name,
         path,
         is_dir,
-        icon: icon_rgba_pidl(pidl, ICON_SIZE),
+        icon: icon_rgba_pidl(pidl, icon_size),
     })
 }
 
@@ -277,7 +275,7 @@ unsafe fn display_name(
     Some(String::from_utf16_lossy(&buffer[..len]))
 }
 
-fn load_folders() -> Vec<ShellItem> {
+fn load_folders(icon_size: u32) -> Vec<ShellItem> {
     let mut seen = Vec::new();
     let mut items = Vec::new();
     for dir in desktop_dirs() {
@@ -296,7 +294,7 @@ fn load_folders() -> Vec<ShellItem> {
             seen.push(name.to_lowercase());
             items.push(ShellItem {
                 is_dir: file_type.is_dir(),
-                icon: icon_rgba(&path, ICON_SIZE),
+                icon: icon_rgba(&path, icon_size),
                 name,
                 path,
             });
@@ -314,14 +312,22 @@ fn wide(path: &Path) -> Vec<u16> {
     path.as_os_str().encode_wide().chain([0]).collect()
 }
 
-/// 从 shell 的超大图像列表取 48px 图标；失败时回退到 SHGFI_LARGEICON 再缩放。
+/// 从 shell 图像列表取最接近目标尺寸的图标，再按目标尺寸绘制；失败时回退到
+/// SHGFI_SMALLICON/SHGFI_LARGEICON。
 fn system_icon(index: i32, size: u32) -> Option<(u32, u32, Vec<u8>)> {
     if index < 0 {
         return None;
     }
+    let list_id = if size <= 16 {
+        SHIL_SMALL
+    } else if size <= 32 {
+        SHIL_LARGE
+    } else {
+        SHIL_EXTRALARGE
+    };
     // SAFETY: COM 已由 load 初始化；IImageList 与 HICON 用完即释放。
     unsafe {
-        let list: IImageList = SHGetImageList(SHIL_EXTRALARGE as i32).ok()?;
+        let list: IImageList = SHGetImageList(list_id as i32).ok()?;
         let icon = list.GetIcon(index, 1).ok()?;
         let result = dib_from_icon(icon.0, size);
         let _ = DestroyIcon(icon.0);
@@ -336,7 +342,12 @@ fn fallback_icon_rgba(
 ) -> Option<(u32, u32, Vec<u8>)> {
     let name = path.map(wide);
     let mut info = SHFILEINFOW::default();
-    let flags = SHGFI_ICON | SHGFI_LARGEICON | if pidl.is_some() { SHGFI_PIDL } else { 0 };
+    let scale = if size <= 16 {
+        SHGFI_SMALLICON
+    } else {
+        SHGFI_LARGEICON
+    };
+    let flags = SHGFI_ICON | scale | if pidl.is_some() { SHGFI_PIDL } else { 0 };
     let first = match pidl {
         Some(pidl) => pidl.cast::<u16>(),
         None => name.as_ref().map_or(ptr::null(), |name| name.as_ptr()),
@@ -458,7 +469,22 @@ fn dib_from_icon(icon: HICON, size: u32) -> Option<(u32, u32, Vec<u8>)> {
         let bgra = std::slice::from_raw_parts(bits.cast::<u8>(), len);
         let mut rgba = Vec::with_capacity(len);
         for pixel in bgra.chunks_exact(4) {
-            rgba.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
+            // DrawIconEx 画出的 DIB 是预乘 alpha；Frame::pixels 需要非预乘 RGBA。
+            // 不还原会让半透明边缘压暗，看起来像图标自带黑描边。
+            let alpha = u32::from(pixel[3]);
+            if alpha == 0 {
+                rgba.extend_from_slice(&[0, 0, 0, 0]);
+            } else {
+                let unpremultiply = |value: u8| {
+                    ((u32::from(value) * 255 + alpha / 2) / alpha).min(255) as u8
+                };
+                rgba.extend_from_slice(&[
+                    unpremultiply(pixel[2]),
+                    unpremultiply(pixel[1]),
+                    unpremultiply(pixel[0]),
+                    pixel[3],
+                ]);
+            }
         }
         windows_sys::Win32::Graphics::Gdi::SelectObject(dc, old);
         DeleteObject(bitmap);

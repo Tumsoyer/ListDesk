@@ -19,10 +19,12 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, IDYES, MB_ICONQUESTION, MB_YESNO,
-    MF_SEPARATOR, MF_STRING, MessageBoxW, PostMessageW, SW_SHOWNORMAL, SetForegroundWindow,
-    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_DRAWITEM, WM_INITMENUPOPUP,
-    WM_MEASUREITEM, WM_NULL,
+    MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MessageBoxW, PostMessageW, SW_SHOWNORMAL,
+    SetForegroundWindow, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_DRAWITEM,
+    WM_INITMENUPOPUP, WM_MEASUREITEM, WM_NULL,
 };
+
+use crate::settings::IconSize;
 
 /// 菜单里由本项目处理的命令。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,6 +37,7 @@ pub enum Action {
     Refresh,
     Repair,
     Quit,
+    SetIconSize(IconSize),
 }
 
 const CMD_FIRST: u32 = 1;
@@ -50,6 +53,9 @@ const CMD_ITEM_COPY: usize = 0x8013;
 const CMD_ITEM_RENAME: usize = 0x8014;
 const CMD_ITEM_DELETE: usize = 0x8015;
 const CMD_ITEM_PROPERTIES: usize = 0x8016;
+const CMD_SIZE_SMALL: usize = 0x8020;
+const CMD_SIZE_MEDIUM: usize = 0x8021;
+const CMD_SIZE_LARGE: usize = 0x8022;
 
 thread_local! {
     static MENU2: RefCell<Option<IContextMenu2>> = const { RefCell::new(None) };
@@ -80,15 +86,21 @@ pub fn handle_menu_message(umsg: u32, wparam: usize, lparam: isize) -> Option<is
 }
 
 /// 显示桌面项或桌面背景的菜单。`path` 是项路径；`background` 为 true 时按文件夹背景处理。
-pub fn show(path: &Path, background: bool, owner: HWND, writable: bool) -> Action {
+pub fn show(
+    path: &Path,
+    background: bool,
+    owner: HWND,
+    writable: bool,
+    icon_size: IconSize,
+) -> Action {
     if !background {
         return show_item_menu(path, owner, writable);
     }
     // SAFETY: 在 UI 线程初始化 COM；已经初始化时返回 S_FALSE，同样需要配对反初始化。
     let initialized = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
     let action = match desktop_context(owner) {
-        Some(context) => show_shell_menu(&context, owner),
-        None => show_fallback(owner),
+        Some(context) => show_shell_menu(&context, owner, icon_size),
+        None => show_fallback(owner, icon_size),
     };
     if initialized {
         // SAFETY: 与上面的 CoInitializeEx 一一配对。
@@ -226,11 +238,11 @@ fn desktop_context(owner: HWND) -> Option<IContextMenu> {
     }
 }
 
-fn show_shell_menu(context: &IContextMenu, owner: HWND) -> Action {
+fn show_shell_menu(context: &IContextMenu, owner: HWND, icon_size: IconSize) -> Action {
     // SAFETY: menu 由本函数创建并在返回前销毁。
     let menu = unsafe { CreatePopupMenu() }.ok();
     let Some(menu) = menu else {
-        return show_fallback(owner);
+        return show_fallback(owner, icon_size);
     };
     // SAFETY: 菜单句柄有效；命令号范围保留给 Shell，项目命令放在范围之外。
     let added = unsafe {
@@ -243,12 +255,13 @@ fn show_shell_menu(context: &IContextMenu, owner: HWND) -> Action {
         unsafe {
             let _ = DestroyMenu(menu);
         }
-        return show_fallback(owner);
+        return show_fallback(owner, icon_size);
     }
     // SAFETY: 菜单句柄有效，文案是静态 UTF-16。
     unsafe {
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, MF_STRING, CMD_REFRESH, w!("刷新"));
+        append_size_menu(menu, icon_size);
         let _ = AppendMenuW(menu, MF_STRING, CMD_REPAIR, w!("修复桌面层级"));
         let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT, w!("退出"));
     }
@@ -259,6 +272,33 @@ fn show_shell_menu(context: &IContextMenu, owner: HWND) -> Action {
         let _ = PostMessageW(Some(owner), WM_NULL, WPARAM(0), LPARAM(0));
     }
     action
+}
+
+/// 追加「图标大小」子菜单，当前档位打勾。
+fn append_size_menu(menu: windows::Win32::UI::WindowsAndMessaging::HMENU, current: IconSize) {
+    // SAFETY: 子菜单句柄有效；父菜单销毁时会一并销毁子菜单。
+    let Some(sub) = (unsafe { CreatePopupMenu() }).ok() else {
+        return;
+    };
+    for (command, size, text) in [
+        (CMD_SIZE_SMALL, IconSize::Small, w!("小（16px）")),
+        (CMD_SIZE_MEDIUM, IconSize::Medium, w!("中（24px）")),
+        (CMD_SIZE_LARGE, IconSize::Large, w!("大（32px）")),
+    ] {
+        let flags = if size == current {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING
+        };
+        // SAFETY: 子菜单句柄有效，文案是静态 UTF-16。
+        unsafe {
+            let _ = AppendMenuW(sub, flags, command, text);
+        }
+    }
+    // SAFETY: menu 与 sub 都有效；sub 交给父菜单管理生命周期。
+    unsafe {
+        let _ = AppendMenuW(menu, MF_POPUP | MF_STRING, sub.0 as usize, w!("图标大小"));
+    }
 }
 
 fn track_menu(
@@ -295,6 +335,9 @@ fn track_menu(
         CMD_REPAIR => Action::Repair,
         CMD_QUIT => Action::Quit,
         CMD_REFRESH => Action::Refresh,
+        CMD_SIZE_SMALL => Action::SetIconSize(IconSize::Small),
+        CMD_SIZE_MEDIUM => Action::SetIconSize(IconSize::Medium),
+        CMD_SIZE_LARGE => Action::SetIconSize(IconSize::Large),
         CMD_OPEN => Action::Open,
         command if command >= CMD_FIRST as usize && command <= CMD_LAST as usize => {
             invoke(context, command - CMD_FIRST as usize, owner);
@@ -324,7 +367,7 @@ fn invoke(context: &IContextMenu, offset: usize, owner: HWND) {
 }
 
 /// Shell 菜单取不到时的最小回退：至少让界面能刷新、修复与退出。
-fn show_fallback(owner: HWND) -> Action {
+fn show_fallback(owner: HWND, icon_size: IconSize) -> Action {
     // SAFETY: menu 由本函数创建并在返回前销毁。
     let menu = unsafe { CreatePopupMenu() }.ok();
     let Some(menu) = menu else {
@@ -333,6 +376,7 @@ fn show_fallback(owner: HWND) -> Action {
     // SAFETY: 菜单句柄有效，文案是静态 UTF-16。
     unsafe {
         let _ = AppendMenuW(menu, MF_STRING, CMD_REFRESH, w!("刷新"));
+        append_size_menu(menu, icon_size);
         let _ = AppendMenuW(menu, MF_STRING, CMD_REPAIR, w!("修复桌面层级"));
         let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT, w!("退出"));
     }
@@ -364,6 +408,9 @@ fn show_fallback(owner: HWND) -> Action {
         CMD_REFRESH => Action::Refresh,
         CMD_REPAIR => Action::Repair,
         CMD_QUIT => Action::Quit,
+        CMD_SIZE_SMALL => Action::SetIconSize(IconSize::Small),
+        CMD_SIZE_MEDIUM => Action::SetIconSize(IconSize::Medium),
+        CMD_SIZE_LARGE => Action::SetIconSize(IconSize::Large),
         CMD_OPEN => Action::Open,
         _ => Action::None,
     }

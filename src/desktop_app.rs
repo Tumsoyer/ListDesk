@@ -181,18 +181,20 @@ impl DesktopApp {
 
     fn relayout(&mut self) {
         let names: Vec<String> = self.items.iter().map(|item| item.name.clone()).collect();
+        let tier = self.settings.icon_size;
+        let font = tier.font_px();
         let (tiles, _) = layout::list_layout(
             &names,
             self.window_size,
-            48.0,
-            56.0,
-            8.0,
+            tier.icon_px() as f32,
+            tier.row_height(),
+            tier.row_gap(),
             8.0,
             16.0,
-            170.0,
+            110.0,
             |name| {
                 name.chars()
-                    .map(|c| if c.is_ascii() { 8.0 } else { 15.0 })
+                    .map(|c| if c.is_ascii() { font * 0.6 } else { font })
                     .sum()
             },
         );
@@ -200,7 +202,7 @@ impl DesktopApp {
     }
 
     fn refresh(&mut self) {
-        self.items = shell_items::load();
+        self.items = shell_items::load(self.settings.icon_size.icon_px());
         self.selected = None;
         self.renaming = None;
         self.rename_dragging = false;
@@ -457,6 +459,7 @@ impl DesktopApp {
             background,
             windows::Win32::Foundation::HWND(hwnd),
             self.settings.write,
+            self.settings.icon_size,
         );
         action_log(&format!("menu_action={action:?}"));
         match action {
@@ -471,6 +474,15 @@ impl DesktopApp {
                 }
             }
             Action::Quit => self.quit.store(true, std::sync::atomic::Ordering::Release),
+            Action::SetIconSize(size) => {
+                if self.settings.icon_size != size {
+                    self.settings.icon_size = size;
+                    if let Err(error) = self.settings.save() {
+                        action_log(&format!("settings_save_fail error={error}"));
+                    }
+                    self.refresh();
+                }
+            }
             Action::None => {}
         }
     }
@@ -757,14 +769,23 @@ impl App for DesktopApp {
                     .as_ref()
                     .and_then(|(_, offsets)| offsets.get(caret).copied())
                     .unwrap_or(caret as f32 * 8.0);
+                let box_height = (self.settings.icon_size.font_px() + 9.0).max(20.0);
                 let (box_x, box_y) = self
                     .rename_hit
                     .as_ref()
                     .map(|(rect, _)| (rect.x, rect.y))
-                    .unwrap_or((tile.x + 22.0, tile.y + 2.0));
+                    .unwrap_or((
+                        tile.x + self.settings.icon_size.icon_px() as f32 + 6.0,
+                        tile.y + (tile.height - box_height) / 2.0,
+                    ));
                 ui.set_ime_caret(
                     &area,
-                    Rect::new(box_x + 3.0 + offset, box_y + 3.0, 1.0, 20.0),
+                    Rect::new(
+                        box_x + 3.0 + offset,
+                        box_y + 3.0,
+                        1.0,
+                        box_height - 6.0,
+                    ),
                 );
             }
         });
@@ -781,7 +802,9 @@ impl App for DesktopApp {
             return;
         }
         let clip = rect;
-        let font = Font::ui(15.0);
+        let tier = self.settings.icon_size;
+        let font = Font::ui(tier.font_px());
+        let icon_px = tier.icon_px() as f32;
         let metrics = frame.metrics(font);
         self.rename_hit = None;
         for (tile, item) in self.tiles.iter().zip(self.items.iter()) {
@@ -794,7 +817,7 @@ impl App for DesktopApp {
             }
             let cut = self.cut_path.as_ref() == Some(&item.path);
             if let Some((width, height, rgba)) = &item.icon {
-                let icon_x = tile.x + 4.0;
+                let icon_x = tile.x + 2.0;
                 let icon_y = tile.y + (tile.height - *height as f32) / 2.0;
                 if cut {
                     let dimmed = dim_rgba(rgba);
@@ -803,7 +826,7 @@ impl App for DesktopApp {
                     frame.pixels((icon_x, icon_y), *width, *height, rgba, clip);
                 }
             }
-            let text_x = tile.x + 58.0;
+            let text_x = tile.x + icon_px + 6.0;
             let baseline =
                 tile.y + (tile.height - (metrics.ascent + metrics.descent)) / 2.0 + metrics.ascent;
             let ink = if item.is_dir {
@@ -847,7 +870,7 @@ impl App for DesktopApp {
                     frame.measure(font, &self.preedit)
                 };
                 let box_width = (3.0 + name_width + preedit_width + 15.0).max(72.0);
-                let box_height = 24.0;
+                let box_height = (tier.font_px() + 9.0).max(20.0);
                 let box_y = tile.y + (tile.height - box_height) / 2.0;
                 frame.rect(
                     Rect::new(text_x, box_y, box_width, box_height),
@@ -877,7 +900,7 @@ impl App for DesktopApp {
                             text_start + offsets[selected_from] + shift,
                             box_y + 2.0,
                             offsets[selected_to] - offsets[selected_from],
-                            20.0,
+                            box_height - 4.0,
                         ),
                         border,
                     );
@@ -926,7 +949,7 @@ impl App for DesktopApp {
                     let scale = frame.scale();
                     let caret_left = ((preedit_x + preedit_width) * scale).round() / scale;
                     frame.rect(
-                        Rect::new(caret_left, box_y + 3.0, 1.0 / scale, 18.0),
+                        Rect::new(caret_left, box_y + 3.0, 1.0 / scale, box_height - 6.0),
                         Color::hex(0x111827),
                     );
                 }
@@ -1020,6 +1043,7 @@ mod tests {
         let mut app = DesktopApp::new(Settings {
             takeover: false,
             write: true,
+            icon_size: crate::settings::IconSize::Large,
         });
         app.window_size = (420.0, 300.0);
         app.items = vec![
