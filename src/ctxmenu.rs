@@ -173,7 +173,7 @@ fn show_item_menu(
         CMD_ITEM_RENAME => Action::Rename,
         CMD_ITEM_DELETE => Action::Delete,
         CMD_ITEM_PROPERTIES => {
-            shell_execute(owner, "properties", path, None);
+            shell_items::properties(path, owner.0);
             Action::None
         }
         _ => Action::None,

@@ -28,9 +28,9 @@ use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, 
 use windows_sys::Win32::UI::Shell::{
     FOLDERID_Desktop, FOLDERID_PublicDesktop, FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION,
     SHFILEINFOW, SHFILEOPSTRUCTW, SHGFI_DISPLAYNAME, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_PIDL,
-    SHGFI_SMALLICON, SHGFI_SYSICONINDEX, SHEmptyRecycleBinW, SHERB_NOCONFIRMATION,
+    SHGFI_SMALLICON, SHGFI_SYSICONINDEX, SHEmptyRecycleBinW, SHOP_FILEPATH, SHERB_NOCONFIRMATION,
     SHERB_NOPROGRESSUI, SHERB_NOSOUND, SHFileOperationW, SHGetFileInfoW, SHGetKnownFolderPath,
-    SHParseDisplayName, ShellExecuteW,
+    SHObjectProperties, SHParseDisplayName, ShellExecuteW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DI_NORMAL, DestroyIcon, DrawIconEx, HICON, SW_SHOWNORMAL,
@@ -643,19 +643,15 @@ pub fn open(item: &ShellItem, hwnd: HWND) {
 }
 
 /// 打开系统「属性」对话框。
+///
+/// 用 `SHObjectProperties` 而不是 `ShellExecuteW(..., "properties", ...)`：后者依赖文件类型
+/// 是否注册了 `properties` 动词，多数桌面项（尤其虚拟项）没有，点了会毫无反应。
+/// `SHObjectProperties` 是资源管理器打开属性页用的同一个 API，对任意对象都有效。
 pub fn properties(path: &Path, hwnd: HWND) {
-    let verb: Vec<u16> = "properties\0".encode_utf16().collect();
     let file = wide(path);
-    // SAFETY: 字符串都以 NUL 结尾，hwnd 可为桌面窗口。
+    // SAFETY: 字符串以 NUL 结尾，hwnd 是桌面覆盖窗口；SHOP_FILEPATH 走文件系统路径。
     unsafe {
-        ShellExecuteW(
-            hwnd,
-            verb.as_ptr(),
-            file.as_ptr(),
-            ptr::null(),
-            ptr::null(),
-            SW_SHOWNORMAL,
-        );
+        SHObjectProperties(hwnd, SHOP_FILEPATH as u32, file.as_ptr(), ptr::null());
     }
 }
 
