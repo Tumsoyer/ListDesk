@@ -1,9 +1,9 @@
 //! CPUI 应用：常驻后台，首帧打开桌面覆盖窗口，绘制并转发桌面交互。
 
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
-use std::time::Instant;
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use cpui::{
     App, AppControl, Bitmap, Color, Font, Frame, Key, KeyCode, Rect, Sizing, TextDirection, Ui,
@@ -20,8 +20,25 @@ use crate::shell_items::{self, ShellItem};
 use crate::tray;
 use crate::wallpaper;
 
-const DOUBLE_CLICK: std::time::Duration = std::time::Duration::from_millis(500);
+const DOUBLE_CLICK: Duration = Duration::from_millis(500);
 const RENAME_TAG: u32 = 1;
+/// 悬停后延迟多久显示信息提示，与资源管理器接近。
+const HOVER_DELAY: Duration = Duration::from_millis(450);
+
+/// 悬停提示的共享状态：主线程在 relayout 时更新 targets，轮询线程更新命中与文本。
+#[derive(Default)]
+struct HoverState {
+    /// 命中区域快照：(矩形, 项路径)，按 tiles 顺序。
+    targets: Vec<(Rect, PathBuf)>,
+    /// 当前悬停的项序号与鼠标逻辑坐标。
+    hover: Option<(usize, (f32, f32))>,
+    /// 已解析的信息提示文本（多行）。
+    tip: Option<String>,
+    /// 是否已过延迟可以显示。
+    shown: bool,
+    /// 重命名等编辑态暂停提示。
+    paused: bool,
+}
 
 /// 轻量动作日志，便于在真机上定位键盘与剪贴板链路问题；只记动作，不记输入文本。
 /// 剪切中的图标整体降透明度，视觉上与资源管理器一致。
@@ -77,6 +94,31 @@ fn rename_base_len(name: &str, is_dir: bool) -> usize {
         Some(byte) if byte > 0 && byte + 1 < name.len() => name[..byte].chars().count(),
         _ => total,
     }
+}
+
+/// 提示浮层位置：默认在指针右下，越界则翻到另一侧并夹在区域内。
+/// 指针落在哪一项上；空快照或落在空白处返回 None。
+fn hit_targets(targets: &[(Rect, PathBuf)], point: (f32, f32)) -> Option<usize> {
+    targets.iter().position(|(rect, _)| {
+        point.0 >= rect.x
+            && point.0 < rect.x + rect.w
+            && point.1 >= rect.y
+            && point.1 < rect.y + rect.h
+    })
+}
+
+fn tip_position(mx: f32, my: f32, width: f32, height: f32, area_w: f32, area_h: f32) -> (f32, f32) {
+    let max_x = (area_w - width - 4.0).max(4.0);
+    let max_y = (area_h - height - 4.0).max(4.0);
+    let mut x = mx + 14.0;
+    let mut y = my + 18.0;
+    if x + width > area_w - 4.0 {
+        x = mx - width - 14.0;
+    }
+    if y + height > area_h - 4.0 {
+        y = my - height - 18.0;
+    }
+    (x.clamp(4.0, max_x), y.clamp(4.0, max_y))
 }
 
 fn is_word_char(c: char) -> bool {
@@ -160,6 +202,7 @@ pub struct DesktopApp {
     waker: Option<Waker>,
     notified: bool,
     want_focus: bool,
+    hover: Arc<Mutex<HoverState>>,
 }
 
 impl DesktopApp {
@@ -216,6 +259,7 @@ impl DesktopApp {
             waker: None,
             notified: false,
             want_focus: false,
+            hover: Arc::new(Mutex::new(HoverState::default())),
         }
     }
 
@@ -239,6 +283,25 @@ impl DesktopApp {
             },
         );
         self.tiles = tiles;
+        // 悬停命中用的快照，与 tiles 一一对应。
+        let targets = self
+            .tiles
+            .iter()
+            .zip(self.items.iter())
+            .map(|(tile, item)| {
+                (
+                    Rect::new(tile.x, tile.y, tile.width, tile.height),
+                    item.path.clone(),
+                )
+            })
+            .collect();
+        if let Ok(mut state) = self.hover.lock() {
+            state.targets = targets;
+            // 布局变了，旧的悬停项与提示立即失效。
+            state.hover = None;
+            state.tip = None;
+            state.shown = false;
+        }
     }
 
     fn refresh(&mut self) {
@@ -422,6 +485,126 @@ impl DesktopApp {
     fn stop_blink(&mut self) {
         self.rename_blink
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    /// 悬停轮询：CPUI 不因鼠标停留而重绘，这里定时读光标位置，
+    /// 命中项变化时唤醒重绘，停留超过 HOVER_DELAY 后取系统提示文本再唤醒。
+    fn start_hover_watch(&self) {
+        let Some(waker) = self.waker.clone() else {
+            return;
+        };
+        let hover = Arc::clone(&self.hover);
+        let stop = Arc::clone(&self.stop);
+        std::thread::spawn(move || {
+            let mut entered: Option<Instant> = None;
+            loop {
+                if stop.load(Ordering::Acquire) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(40));
+                let pointer = cover::cursor_position();
+                let mut changed = false;
+                let mut resolve = None;
+                if let Ok(mut state) = hover.lock() {
+                    // 命中与状态更新在同一把锁内，避免 relayout 换 targets 后索引失效。
+                    let hit = pointer.and_then(|point| hit_targets(&state.targets, point));
+                    match (hit, pointer) {
+                        (Some(index), Some(point)) => {
+                            let same = state.hover.is_some_and(|(old, _)| old == index);
+                            // 鼠标在同一项内移动也更新坐标，让浮层跟随指针。
+                            if !same {
+                                state.hover = Some((index, point));
+                                state.tip = None;
+                                state.shown = false;
+                                entered = Some(Instant::now());
+                                changed = true;
+                            } else {
+                                state.hover = Some((index, point));
+                                if state.shown {
+                                    changed = true; // 已显示时跟随光标
+                                }
+                            }
+                            if !state.shown
+                                && !state.paused
+                                && entered.is_some_and(|at| at.elapsed() >= HOVER_DELAY)
+                            {
+                                resolve = state.targets.get(index).map(|(_, path)| path.clone());
+                            }
+                        }
+                        _ => {
+                            if state.hover.is_some() || state.shown {
+                                state.hover = None;
+                                state.tip = None;
+                                state.shown = false;
+                                changed = true;
+                            }
+                            entered = None;
+                        }
+                    }
+                }
+                if let Some(path) = resolve {
+                    // 在轮询线程解析 Shell 提示，不阻塞 UI；COM 在 info_tip 内自初始化。
+                    let tip = shell_items::info_tip(&path).filter(|text| !text.trim().is_empty());
+                    if let Ok(mut state) = hover.lock() {
+                        // 期间悬停项可能已变化，只有仍是同一项才显示。
+                        let still_same = state
+                            .hover
+                            .map(|(index, _)| {
+                                state.targets.get(index).is_some_and(|(_, p)| *p == path)
+                            })
+                            .unwrap_or(false);
+                        if still_same {
+                            state.tip = tip;
+                            state.shown = true;
+                            changed = true;
+                        }
+                    }
+                }
+                if changed {
+                    waker.wake();
+                }
+            }
+        });
+    }
+
+    /// 画原生风格的信息提示浮层：浅黄底、细边框、黑字，位置跟随鼠标并避开屏幕边缘。
+    fn draw_hover_tip(&self, frame: &mut Frame<'_>, clip: Rect) {
+        let Ok(state) = self.hover.lock() else {
+            return;
+        };
+        let (Some(tip), Some((_, (mx, my)))) = (state.tip.as_deref(), state.hover) else {
+            return;
+        };
+        if !state.shown || tip.is_empty() {
+            return;
+        }
+        let font = Font::ui(12.0);
+        let metrics = frame.metrics(font);
+        let line_h = metrics.ascent + metrics.descent + 2.0;
+        let lines: Vec<&str> = tip.lines().filter(|line| !line.trim().is_empty()).collect();
+        if lines.is_empty() {
+            return;
+        }
+        let text_w = lines
+            .iter()
+            .map(|line| frame.measure(font, line))
+            .fold(0.0_f32, f32::max);
+        let pad_x = 9.0;
+        let pad_y = 6.0;
+        let width = text_w + pad_x * 2.0;
+        let height = line_h * lines.len() as f32 + pad_y * 2.0;
+        let (x, y) = tip_position(mx, my, width, height, clip.w, clip.h);
+        let box_rect = Rect::new(x, y, width, height);
+        frame.rounded(box_rect, 3.0, Color::hex(0xffffe1));
+        let border = Color::hex(0x8a8a68);
+        frame.rect(Rect::new(x, y, width, 1.0), border);
+        frame.rect(Rect::new(x, y + height - 1.0, width, 1.0), border);
+        frame.rect(Rect::new(x, y, 1.0, height), border);
+        frame.rect(Rect::new(x + width - 1.0, y, 1.0, height), border);
+        for (index, line) in lines.iter().enumerate() {
+            let baseline = y + pad_y + index as f32 * line_h + metrics.ascent;
+            frame.text(font, (x + pad_x, baseline), line, Color::hex(0x1a1a1a), clip);
+        }
     }
 
     fn rename_selection(&self) -> (usize, usize) {
@@ -1133,6 +1316,18 @@ impl DesktopApp {
 
 impl App for DesktopApp {
     fn ui(&mut self, ui: &mut Ui<'_>) {
+        // 编辑态暂停悬停提示，避免改名输入框旁突然弹出黄框。
+        if let Ok(mut state) = self.hover.lock() {
+            let paused = self.renaming.is_some();
+            if paused != state.paused {
+                state.paused = paused;
+                if paused {
+                    state.hover = None;
+                    state.tip = None;
+                    state.shown = false;
+                }
+            }
+        }
         let writable = self.write_flag.load(std::sync::atomic::Ordering::Acquire);
         if writable != self.settings.write {
             self.settings.write = writable;
@@ -1467,6 +1662,7 @@ impl App for DesktopApp {
                 self.rename_hit = Some((Rect::new(text_x, box_y, box_width, box_height), offsets));
             }
         }
+        self.draw_hover_tip(frame, rect);
         self.painted
             .store(true, std::sync::atomic::Ordering::Release);
     }
@@ -1512,9 +1708,10 @@ impl App for DesktopApp {
                 }
                 // 留一点时间让首帧真正呈现到屏幕。
                 std::thread::sleep(std::time::Duration::from_millis(150));
-                tray::notify("cpui-desktop", "已启动，桌面已切换为列表视图。");
+                tray::notify("列桌 ListDesk", "已启动，桌面已切换为列表视图。");
             });
             self.refresh();
+            self.start_hover_watch();
             if let Some(waker) = &self.waker {
                 self.watch = shell_items::desktop_dirs()
                     .into_iter()
@@ -1566,6 +1763,33 @@ impl Drop for DesktopApp {
 mod tests {
     use super::*;
     use cpui::{Context, Offscreen, Theme};
+
+    #[test]
+    fn hit_test_matches_item_bounds() {
+        let targets = vec![
+            (Rect::new(8.0, 16.0, 100.0, 30.0), PathBuf::from("a")),
+            (Rect::new(8.0, 46.0, 100.0, 30.0), PathBuf::from("b")),
+        ];
+        assert_eq!(hit_targets(&targets, (50.0, 20.0)), Some(0));
+        assert_eq!(hit_targets(&targets, (50.0, 46.0)), Some(1));
+        // 边界：右/下边缘不属于该项；空白、越界与空快照都不命中。
+        assert_eq!(hit_targets(&targets, (108.0, 20.0)), None);
+        assert_eq!(hit_targets(&targets, (50.0, 76.0)), None);
+        assert_eq!(hit_targets(&[], (50.0, 20.0)), None);
+    }
+
+    #[test]
+    fn hover_tip_stays_inside_and_flips_near_edges() {
+        // 指针在中间：落在右下偏移处。
+        assert_eq!(tip_position(100.0, 100.0, 120.0, 60.0, 800.0, 600.0), (114.0, 118.0));
+        // 靠近右下：翻到左上。
+        let (x, y) = tip_position(780.0, 580.0, 120.0, 60.0, 800.0, 600.0);
+        assert!(x < 780.0 && y < 580.0);
+        assert!(x + 120.0 <= 800.0 && y + 60.0 <= 600.0);
+        // 极小区域：夹在 4px 边距内，不会出现负坐标。
+        let (x, y) = tip_position(10.0, 10.0, 400.0, 300.0, 200.0, 150.0);
+        assert!(x >= 4.0 && y >= 4.0);
+    }
 
     fn app() -> DesktopApp {
         let mut app = DesktopApp::new(Settings {
@@ -1626,6 +1850,40 @@ mod tests {
             }
         }
         count
+    }
+
+    #[test]
+    fn hover_tip_paints_near_the_pointer() {
+        let mut app = app();
+        app.relayout();
+        if let Ok(mut state) = app.hover.lock() {
+            state.tip = Some("类型：文本文档\r\n大小：1.0 KB (1,024 字节)".to_owned());
+            state.hover = Some((0, (40.0, 60.0)));
+            state.shown = true;
+        }
+        let mut target = Offscreen::new(420.0, 300.0, 1.0).unwrap();
+        let mut ctx = Context::new(Theme::dark());
+        ctx.frame(&mut target, &mut app);
+        // 指针在 (40,60)，提示框从右下偏移 (54,78) 起，浅黄底放在这一段里。
+        assert!(count_color(&target, 54.0, 200.0, 78.0, 140.0, 0xffffe1) > 200);
+        // 框内应有深色文字像素。
+        let dark = (80..135)
+            .flat_map(|y| (55..250).map(move |x| (x, y)))
+            .filter(|&(x, y)| {
+                let value = pixel(&target, x as f32, y as f32);
+                (value >> 16) & 0xff < 0x40 && (value >> 8) & 0xff < 0x40 && value & 0xff < 0x40
+            })
+            .count();
+        assert!(dark > 30, "tooltip text pixels: {dark}");
+
+        // 撤掉提示后同一区域恢复，说明浮层不是常驻。
+        if let Ok(mut state) = app.hover.lock() {
+            state.shown = false;
+            state.tip = None;
+        }
+        target.invalidate();
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(count_color(&target, 54.0, 200.0, 78.0, 140.0, 0xffffe1), 0);
     }
 
     #[test]

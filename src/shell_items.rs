@@ -28,6 +28,7 @@ use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, 
 use windows_sys::Win32::UI::Shell::{
     FOLDERID_Desktop, FOLDERID_PublicDesktop, FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION,
     SHFILEINFOW, SHFILEOPSTRUCTW, SHGFI_DISPLAYNAME, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_PIDL,
+    SHGFI_TYPENAME,
     SHGFI_SMALLICON, SHGFI_SYSICONINDEX, SHEmptyRecycleBinW, SHOP_FILEPATH, SHERB_NOCONFIRMATION,
     SHERB_NOPROGRESSUI, SHERB_NOSOUND, SHFileOperationW, SHGetFileInfoW, SHGetKnownFolderPath,
     SHObjectProperties, SHParseDisplayName, ShellExecuteW,
@@ -642,6 +643,163 @@ pub fn open(item: &ShellItem, hwnd: HWND) {
     }
 }
 
+/// 悬停提示文本：类型、大小、修改日期，多行用 CRLF 分隔，与资源管理器悬停看到的一致。
+///
+/// 不依赖 `IQueryInfo::GetInfoTip`：桌面文件大多没有该接口实现的提示串，
+/// 取回来是空的（或错误对象），所以直接按资源管理器展示的三项组合。
+pub fn info_tip(path: &Path) -> Option<String> {
+    if let Some(text) = virtual_tip(path) {
+        return Some(text.to_owned());
+    }
+    let meta = std::fs::metadata(path).ok()?;
+    let mut lines = vec![format!("类型：{}", type_name(path, meta.is_dir()))];
+    if !meta.is_dir() {
+        lines.push(format!("大小：{}", human_size(meta.len())));
+    }
+    if let Ok(modified) = meta.modified()
+        && let Some(text) = local_time_text(modified)
+    {
+        lines.push(format!("修改日期：{text}"));
+    }
+    Some(lines.join("\r\n"))
+}
+
+/// 「此电脑 / 网络 / 回收站」这类虚拟项没有文件系统元数据，按系统说明文字给提示。
+fn virtual_tip(path: &Path) -> Option<&'static str> {
+    match path.to_string_lossy().to_ascii_uppercase().as_str() {
+        "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}" => {
+            Some("显示连接到此计算机的驱动器和硬件。")
+        }
+        "::{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}" => Some("显示网络上的计算机和设备。"),
+        "::{645FF040-5081-101B-9F08-00AA002F954E}" => Some("显示已删除的文件和文件夹。"),
+        _ => None,
+    }
+}
+
+/// Shell 的类型名（如「文本文档」「快捷方式」「文件夹」）；取不到时按目录/扩展名兜底。
+fn type_name(path: &Path, is_dir: bool) -> String {
+    let file = wide(path);
+    let mut info: SHFILEINFOW = unsafe { std::mem::zeroed() };
+    // SAFETY: file 以 NUL 结尾；info 是本栈结构，只由系统填写。
+    let ok = unsafe {
+        SHGetFileInfoW(
+            file.as_ptr(),
+            0,
+            &mut info,
+            std::mem::size_of::<SHFILEINFOW>() as u32,
+            SHGFI_TYPENAME,
+        )
+    };
+    if ok != 0 {
+        let len = info
+            .szTypeName
+            .iter()
+            .position(|unit| *unit == 0)
+            .unwrap_or(info.szTypeName.len());
+        if len > 0 {
+            return String::from_utf16_lossy(&info.szTypeName[..len]);
+        }
+    }
+    if is_dir {
+        return "文件夹".to_owned();
+    }
+    match path
+        .extension()
+        .map(|ext| ext.to_string_lossy().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("lnk") => "快捷方式".to_owned(),
+        Some("txt") => "文本文档".to_owned(),
+        _ => "文件".to_owned(),
+    }
+}
+
+/// 与资源管理器一致的大小写法：`1.23 MB (1,290,000 字节)`，小块直接给字节数。
+fn human_size(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let value = bytes as f64;
+    if value < KB {
+        return format!("{bytes} 字节");
+    }
+    let (scaled, unit) = if value < MB {
+        (value / KB, "KB")
+    } else if value < GB {
+        (value / MB, "MB")
+    } else {
+        (value / GB, "GB")
+    };
+    format!("{scaled:.1} {unit} ({} 字节)", group_digits(bytes))
+}
+
+/// 千位分组，只用于大小里的字节数。
+fn group_digits(value: u64) -> String {
+    let digits = value.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, ch) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// 修改时间换成本地时区文本 `YYYY-MM-DD HH:MM`，时区换算交给系统，自动处理夏令时。
+fn local_time_text(modified: std::time::SystemTime) -> Option<String> {
+    use windows_sys::Win32::Foundation::SYSTEMTIME;
+    use windows_sys::Win32::System::Time::SystemTimeToTzSpecificLocalTime;
+
+    let since = modified
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let utc = system_time_from_unix(since.as_secs(), since.subsec_nanos());
+    let mut local = SYSTEMTIME::default();
+    // SAFETY: 空时区参数表示用当前时区；两个结构都是本栈变量。
+    let ok = unsafe { SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local) };
+    if ok == 0 {
+        return None;
+    }
+    Some(format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}",
+        local.wYear, local.wMonth, local.wDay, local.wHour, local.wMinute
+    ))
+}
+
+/// Unix 秒数换成 SYSTEMTIME（UTC）；纯算术，便于单测。
+fn system_time_from_unix(seconds: u64, nanos: u32) -> windows_sys::Win32::Foundation::SYSTEMTIME {
+    use windows_sys::Win32::Foundation::SYSTEMTIME;
+    let days = (seconds / 86_400) as i64;
+    let rem = seconds % 86_400;
+    let (year, month, day) = civil_from_days(days);
+    SYSTEMTIME {
+        wYear: year as u16,
+        wMonth: month as u16,
+        // SYSTEMTIME 里 0 是周日；1970-01-01 是周四。
+        wDayOfWeek: ((days + 4).rem_euclid(7)) as u16,
+        wDay: day as u16,
+        wHour: (rem / 3_600) as u16,
+        wMinute: ((rem % 3_600) / 60) as u16,
+        wSecond: (rem % 60) as u16,
+        wMilliseconds: (nanos / 1_000_000) as u16,
+    }
+}
+
+/// 自 1970-01-01 起的天数换成公历年月日（Howard Hinnant 的 civil_from_days）。
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if month <= 2 { year + 1 } else { year }, month, day)
+}
+
 /// 打开系统「属性」对话框。
 ///
 /// 用 `SHObjectProperties` 而不是 `ShellExecuteW(..., "properties", ...)`：后者依赖文件类型
@@ -912,6 +1070,49 @@ fn _handle_type(_: HANDLE) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn human_size_matches_explorer_style() {
+        assert_eq!(human_size(0), "0 字节");
+        assert_eq!(human_size(1023), "1023 字节");
+        assert_eq!(human_size(1024), "1.0 KB (1,024 字节)");
+        assert_eq!(human_size(1_290_000), "1.2 MB (1,290,000 字节)");
+        assert_eq!(human_size(3_200_000_000), "3.0 GB (3,200,000,000 字节)");
+    }
+
+    #[test]
+    fn unix_seconds_convert_to_utc_calendar_date() {
+        // 2026-12-09T13:41:00Z
+        let time = system_time_from_unix(1_796_823_660, 0);
+        assert_eq!(time.wYear, 2026);
+        assert_eq!(time.wMonth, 12);
+        assert_eq!(time.wDay, 9);
+        assert_eq!(time.wHour, 13);
+        assert_eq!(time.wMinute, 41);
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(civil_from_days(59), (1970, 3, 1));
+    }
+
+    #[test]
+    fn virtual_items_get_static_tips() {
+        assert!(virtual_tip(Path::new("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}")).is_some());
+        assert!(virtual_tip(Path::new("C:\\Windows")).is_none());
+    }
+
+    #[test]
+    #[ignore]
+    fn debug_info_tip() {
+        for dir in desktop_dirs() {
+            eprintln!("dir: {dir:?}");
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten().take(4) {
+                let path = entry.path();
+                eprintln!("  {:?} => {:?}", path, info_tip(&path));
+            }
+        }
+    }
 
     #[test]
     fn rename_keeps_original_extension() {
