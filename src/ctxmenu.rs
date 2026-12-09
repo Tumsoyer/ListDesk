@@ -210,15 +210,15 @@ fn show_background_menu(
             append_new_document_menu(menu);
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         }
-        let _ = AppendMenuW(menu, MF_STRING, CMD_DISPLAY_SETTINGS, w!("显示设置"));
-        let _ = AppendMenuW(menu, MF_STRING, CMD_PERSONALIZE, w!("个性化"));
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, MF_STRING, CMD_REFRESH, w!("刷新"));
         if can_paste {
             let _ = AppendMenuW(menu, MF_STRING, CMD_PASTE, w!("粘贴"));
         }
         append_sort_menu(menu, sort, descending);
         append_size_menu(menu, icon_size);
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(menu, MF_STRING, CMD_DISPLAY_SETTINGS, w!("显示设置"));
+        let _ = AppendMenuW(menu, MF_STRING, CMD_PERSONALIZE, w!("个性化"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT, w!("退出"));
     }
