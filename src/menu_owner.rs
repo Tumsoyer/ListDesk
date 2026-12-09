@@ -26,10 +26,11 @@ use windows_sys::Win32::Graphics::Dwm::{
     DWM_WINDOW_CORNER_PREFERENCE,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontIndirectW, CreateSolidBrush,
-    DeleteDC, DeleteObject, FillRect, GdiFlush, GetDC, GetDCEx, GetSysColor,
-    GetTextExtentPoint32W, ReleaseDC, SelectObject, WindowFromDC, COLOR_MENU, COLOR_MENUTEXT,
-    DCX_CACHE, DCX_WINDOW, DT_LEFT, DT_SINGLELINE, DT_VCENTER, HGDIOBJ, HFONT, SRCCOPY,
+    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontIndirectW, CreateRoundRectRgn,
+    CreateSolidBrush, DeleteDC, DeleteObject, FillRect, GdiFlush, GetDC, GetDCEx, GetPixel,
+    GetSysColor, GetTextExtentPoint32W, ReleaseDC, SelectObject, SetWindowRgn, WindowFromDC,
+    COLOR_MENU, COLOR_MENUTEXT, DCX_CACHE, DCX_WINDOW, DT_LEFT, DT_SINGLELINE, DT_VCENTER, HGDIOBJ,
+    HFONT, SRCCOPY,
 };
 use windows_sys::Win32::UI::Controls::{
     CloseThemeData, DrawThemeBackground, DrawThemeText, GetThemePartSize, OpenThemeData, HTHEME,
@@ -42,9 +43,9 @@ use windows_sys::Win32::UI::HiDpi::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, DefWindowProcW, GetMenuItemCount, GetWindowRect, InsertMenuItemW,
-    SetWindowLongPtrW, SystemParametersInfoW, GWLP_WNDPROC, HMENU, MENUITEMINFOW, MFS_CHECKED,
-    MFS_DISABLED, MFS_GRAYED, MFT_OWNERDRAW, MFT_SEPARATOR, MIIM_DATA, MIIM_FTYPE, MIIM_ID,
-    MIIM_STATE, MIIM_SUBMENU, NONCLIENTMETRICSW, PostMessageW, SPI_GETNONCLIENTMETRICS,
+    SetWindowLongPtrW, SystemParametersInfoW, GWLP_WNDPROC, HMENU, MENUITEMINFOW,
+    MFS_CHECKED, MFS_DISABLED, MFS_GRAYED, MFT_OWNERDRAW, MFT_SEPARATOR, MIIM_DATA, MIIM_FTYPE,
+    MIIM_ID, MIIM_STATE, MIIM_SUBMENU, NONCLIENTMETRICSW, PostMessageW, SPI_GETNONCLIENTMETRICS,
     WNDPROC,
 };
 
@@ -76,6 +77,8 @@ const CHECK_CENTER: f32 = 15.5;
 const HOVER_INSET: f32 = 5.0;
 /// 原生悬停泡泡的圆角半径（100% DPI 实测）。
 const HOVER_RADIUS: f32 = 4.0;
+/// 菜单窗口圆角半径（Win10 退回窗口区域时使用，与 Win11 小圆角一致）。
+const WINDOW_RADIUS: f32 = 4.0;
 /// 系统经典子菜单箭头的右边缘与行右边缘的距离（100% DPI 实测）。
 const ARROW_RIGHT_GAP: f32 = 9.0;
 /// 系统经典子菜单箭头的最大宽度与总高度（100% DPI 实测）。
@@ -170,12 +173,42 @@ fn ensure_gdiplus() {
     });
 }
 
+/// 悬停泡泡的颜色：优先用系统菜单色；若它与菜单背景几乎同色（Win10 常见），
+/// 则把背景压暗一档，避免浅色高亮在 Win10 上完全看不见。
+fn hover_color(background: u32, menu: u32) -> u32 {
+    let diff = [0u32, 8, 16]
+        .iter()
+        .map(|shift| {
+            let a = (background >> shift) & 0xFF;
+            let b = (menu >> shift) & 0xFF;
+            a.abs_diff(b)
+        })
+        .max()
+        .unwrap_or(0);
+    if diff >= 8 {
+        menu
+    } else {
+        darken(background, 11)
+    }
+}
+
+/// 逐通道压暗，返回 COLORREF（0x00BBGGRR）。
+fn darken(color: u32, amount: u32) -> u32 {
+    let mut result = 0;
+    for shift in [0u32, 8, 16] {
+        let channel = ((color >> shift) & 0xFF).saturating_sub(amount);
+        result |= channel << shift;
+    }
+    result
+}
+
 /// 用系统菜单背景色绘制原生样式的圆角悬停泡泡。
 ///
 /// Win11 的弹出菜单在 owner-draw 模式下不再使用 MENU_POPUPITEM 的热态主题画刷
-/// （系统主题给出的是强调色），原生菜单实际是 COLOR_MENU 的圆角矩形，因此这里按
-/// 实测几何用 GDI+ 抗锯齿复刻；颜色仍只读取系统 COLOR_MENU。
-fn fill_hover(dc: *mut c_void, row: &RECT, scale: f32) {
+/// （系统主题给出的是强调色），原生菜单实际是浅色圆角矩形，因此这里按实测几何用
+/// GDI+ 抗锯齿复刻；颜色优先读取系统 COLOR_MENU，颜色与背景太接近时由调用方传入
+/// 压暗后的颜色。
+fn fill_hover(dc: *mut c_void, row: &RECT, scale: f32, color: u32) {
     ensure_gdiplus();
     let radius = HOVER_RADIUS * scale;
     let left = row.left as f32 + HOVER_INSET * scale;
@@ -217,15 +250,30 @@ fn fill_hover(dc: *mut c_void, row: &RECT, scale: f32) {
                 90.0,
             );
             let _ = GdipClosePathFigure(path);
-            let menu_color = GetSysColor(COLOR_MENU) as u32;
             let mut brush: *mut GpSolidFill = std::ptr::null_mut();
-            if GdipCreateSolidFill(0xFF00_0000 | menu_color, &mut brush) == Status(0) {
+            if GdipCreateSolidFill(0xFF00_0000 | color, &mut brush) == Status(0) {
                 let _ = GdipFillPath(graphics, brush as *mut GpBrush, path);
                 let _ = GdipDeleteBrush(brush as *mut GpBrush);
             }
             let _ = GdipDeletePath(path);
         }
         let _ = GdipDeleteGraphics(graphics);
+    }
+}
+
+/// 读取已绘制行的背景色，用来判断悬停泡泡是否需要压暗。
+fn row_background(dc: *mut c_void, row: &RECT, scale: f32) -> Option<u32> {
+    let x = row.left + px(scale, HOVER_INSET + 2.0);
+    let y = row.top + (row.bottom - row.top) / 2;
+    if x >= row.right || y >= row.bottom {
+        return None;
+    }
+    // SAFETY: dc 属于本次绘制，坐标落在行矩形内。
+    let color = unsafe { GetPixel(dc, x, y) };
+    if color == 0xFFFF_FFFF {
+        None
+    } else {
+        Some(color)
     }
 }
 
@@ -623,7 +671,10 @@ fn draw_row(session: &Session, dc: *mut c_void, row: &RECT, entry: &Entry, selec
         unsafe {
             GdiFlush();
         }
-        fill_hover(dc, row, scale);
+        // SAFETY: 只读取系统菜单色。
+        let menu = unsafe { GetSysColor(COLOR_MENU) as u32 };
+        let color = row_background(dc, row, scale).map_or(menu, |bg| hover_color(bg, menu));
+        fill_hover(dc, row, scale, color);
         // SAFETY: 同上，让泡泡先落到位再画文字。
         unsafe {
             GdiFlush();
@@ -740,50 +791,54 @@ unsafe extern "system" fn menu_window_proc(
 
 /// 在原过程绘制完成后，用菜单文字色重画当前菜单里所有子菜单项的箭头。
 fn paint_arrows(window: HWND) {
-    let prepared = SESSION.with(|slot| {
+    SESSION.with(|slot| {
         let slot = slot.borrow();
-        let session = slot.as_ref()?;
-        let layout = session
+        let Some(session) = slot.as_ref() else {
+            return;
+        };
+        let Some(layout) = session
             .menus
             .iter()
-            .find(|layout| layout.window == Some(window as isize))?;
+            .find(|layout| layout.window == Some(window as isize))
+        else {
+            return;
+        };
         let mut window_rect = RECT::default();
         // SAFETY: window 是当前菜单窗口。
         if unsafe { GetWindowRect(window, &mut window_rect) } == 0 {
-            return None;
-        }
-        let width = window_rect.right - window_rect.left;
-        let scale = scale(session.dpi);
-        let mut rows = Vec::new();
-        let mut top = px(scale, ITEM_TOP);
-        for id in &layout.items {
-            let entry = session.entries.get(id.saturating_sub(1))?;
-            if entry.submenu {
-                rows.push(RECT {
-                    left: px(scale, ITEM_LEFT),
-                    top,
-                    right: width - px(scale, ITEM_LEFT),
-                    bottom: top + entry.height,
-                });
-            }
-            top += entry.height;
-        }
-        Some((scale, rows))
-    });
-    let Some((scale, rows)) = prepared else {
-        return;
-    };
-    // SAFETY: window 是菜单窗口；DC 只在本函数内获取与释放。
-    unsafe {
-        let dc = GetDCEx(window, std::ptr::null_mut(), DCX_WINDOW | DCX_CACHE);
-        if dc.is_null() {
             return;
         }
-        for row in &rows {
-            draw_submenu_arrow(dc, row, scale);
+        let width = window_rect.right - window_rect.left;
+        let height = window_rect.bottom - window_rect.top;
+        let scale = scale(session.dpi);
+        // SAFETY: window 是菜单窗口；DC 只在本函数内获取与释放。
+        unsafe {
+            let dc = GetDCEx(window, std::ptr::null_mut(), DCX_WINDOW | DCX_CACHE);
+            if dc.is_null() {
+                return;
+            }
+            // 系统可能在高亮色下补画自己的子菜单箭头，位置随系统版本/主题变化。
+            // 整窗从底重绘一次把系统箭头一并盖掉，再画我们的箭头，避免 Win10 出现两个交错箭头。
+            render(session, layout, dc, width, height);
+            let mut top = px(scale, ITEM_TOP);
+            for id in &layout.items {
+                let Some(entry) = session.entries.get(id.saturating_sub(1)) else {
+                    break;
+                };
+                if entry.submenu {
+                    let row = RECT {
+                        left: px(scale, ITEM_LEFT),
+                        top,
+                        right: width - px(scale, ITEM_LEFT),
+                        bottom: top + entry.height,
+                    };
+                    draw_submenu_arrow(dc, &row, scale);
+                }
+                top += entry.height;
+            }
+            ReleaseDC(window, dc);
         }
-        ReleaseDC(window, dc);
-    }
+    });
 }
 
 /// 整窗重绘菜单内容（背景、项、分隔线、勾选、文字）。
@@ -843,6 +898,44 @@ fn render_item(session: &Session, layout: &MenuLayout, dc: *mut c_void, width: i
     });
 }
 
+/// Win11 支持窗口圆角偏好与边框颜色；Win10 上申请圆角会失败，
+/// 这里退回窗口区域裁出同样的圆角，避免 Win10 菜单变成直角。
+fn apply_native_rounding(window: HWND, width: i32, height: i32) {
+    let preference = DWMWCP_ROUNDSMALL_VALUE;
+    let border = NATIVE_BORDER_COLOR;
+    // SAFETY: window 是当前菜单窗口；仅设置圆角偏好与 1px 边框颜色，不改变窗口结构。
+    let result = unsafe {
+        DwmSetWindowAttribute(
+            window,
+            DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+            &preference as *const _ as *const c_void,
+            size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+        )
+    };
+    // SAFETY: 同上；Win10 不支持该属性时会被忽略。
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            window,
+            DWMWA_BORDER_COLOR as u32,
+            &border as *const _ as *const c_void,
+            size_of::<u32>() as u32,
+        );
+    }
+    if result == 0 {
+        return;
+    }
+    // SAFETY: 只读窗口 DPI。
+    let dpi = unsafe { GetDpiForWindow(window) };
+    let diameter = (WINDOW_RADIUS * scale(dpi) * 2.0).round().max(2.0) as i32;
+    // SAFETY: 区域在 SetWindowRgn 成功后由系统接管，失败时自行释放。
+    unsafe {
+        let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, diameter, diameter);
+        if !region.is_null() && SetWindowRgn(window, region, 1) == 0 {
+            DeleteObject(region as *mut _);
+        }
+    }
+}
+
 fn draw(item: &DRAWITEMSTRUCT) {
     let prepared = SESSION.with(|slot| {
         let mut slot = slot.borrow_mut();
@@ -891,25 +984,6 @@ fn draw(item: &DRAWITEMSTRUCT) {
         }
         false
     });
-    if needs_rounding {
-        let preference = DWMWCP_ROUNDSMALL_VALUE;
-        let border = NATIVE_BORDER_COLOR;
-        // SAFETY: window 是当前菜单窗口；仅设置圆角偏好与 1px 边框颜色，不改变窗口结构。
-        unsafe {
-            let _ = DwmSetWindowAttribute(
-                window,
-                DWMWA_WINDOW_CORNER_PREFERENCE as u32,
-                &preference as *const _ as *const c_void,
-                size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
-            );
-            let _ = DwmSetWindowAttribute(
-                window,
-                DWMWA_BORDER_COLOR as u32,
-                &border as *const _ as *const c_void,
-                size_of::<u32>() as u32,
-            );
-        }
-    }
     let mut window_rect = RECT::default();
     // SAFETY: window 有效。
     unsafe {
@@ -919,6 +993,9 @@ fn draw(item: &DRAWITEMSTRUCT) {
     }
     let width = window_rect.right - window_rect.left;
     let height = window_rect.bottom - window_rect.top;
+    if needs_rounding {
+        apply_native_rounding(window, width, height);
+    }
     // SAFETY: 取窗口 DC（含非客户区），用于整窗外壳与菜单项绘制。
     let dc = unsafe { GetDCEx(window, std::ptr::null_mut(), DCX_WINDOW | DCX_CACHE) };
     if dc.is_null() {
@@ -991,6 +1068,16 @@ mod tests {
         assert_eq!(px(1.75, NATIVE_WIDTH_EXTRA - CLASSIC_WIDTH_EXTRA_PLAIN), 137);
         assert_eq!(px(2.0, NATIVE_WIDTH_EXTRA - CLASSIC_WIDTH_EXTRA_SEPARATOR), 108);
         assert_eq!(px(2.0, NATIVE_WIDTH_EXTRA - CLASSIC_WIDTH_EXTRA_PLAIN), 156);
+    }
+
+    #[test]
+    fn hover_color_is_visible_on_windows_10() {
+        // Win11：白底与浅灰菜单色差别足够，保持像素基线不变。
+        assert_eq!(hover_color(0x00FF_FFFF, 0x00F0_F0F0), 0x00F0_F0F0);
+        // Win10：菜单背景与 COLOR_MENU 同色时压暗一档，否则高亮完全看不见。
+        assert_eq!(hover_color(0x00F0_F0F0, 0x00F0_F0F0), 0x00E5_E5E5);
+        // 差别刚好达到阈值时仍沿用系统菜单色。
+        assert_eq!(hover_color(0x00FF_FFFF, 0x00F7_F7F7), 0x00F7_F7F7);
     }
 
     #[test]
