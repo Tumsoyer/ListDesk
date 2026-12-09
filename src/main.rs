@@ -20,14 +20,14 @@ use cpui::Options;
 
 fn main() -> Result<(), cpui::Error> {
     if !single_instance::acquire() {
-        eprintln!("cpui-desktop 已在运行");
+        eprintln!("ListDesk 已在运行");
         // 第二个副本没有托盘图标，请求运行中的实例弹气泡提示。
         tray::notify_running_instance();
         return Ok(());
     }
     let settings = settings::Settings::default();
     cpui::run_in_background(
-        Options::new("cpui-desktop"),
+        Options::new("ListDesk"),
         desktop_app::DesktopApp::new(settings),
     )
 }

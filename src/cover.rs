@@ -31,7 +31,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 /// 覆盖窗口标题，同时作为窗口枚举的标识。
-pub const COVER_TITLE: &str = "cpui-desktop-cover";
+pub const COVER_TITLE: &str = "ListDesk";
 
 /// 找到的覆盖窗口句柄；命中后直接复用，避免每个输入帧都枚举全部顶层窗口。
 static COVER_HWND: AtomicIsize = AtomicIsize::new(0);

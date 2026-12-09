@@ -58,6 +58,8 @@ const CMD_QUIT: usize = 2;
 const CMD_WRITE: usize = 3;
 const CMD_HIDDEN: usize = 4;
 const TRAY_ID: u32 = 1;
+/// 嵌入 exe 的图标资源 ID，与 `assets/icon/listdesk.rc` 保持一致。
+const ICON_ID: u16 = 1;
 /// 托盘图标的固定身份。Windows 10 的系统托盘设置按图标身份记录开关，
 /// 不提供 GUID 时每次启动都会被当成新图标，设置页因此出现多条同名条目且默认隐藏。
 const TRAY_GUID: GUID = GUID::from_u128(0x3f2c1a54_9b7e_4c61_9d2a_5e8f7b0c4d31);
@@ -166,7 +168,7 @@ fn show_toast_window() {
     // SAFETY: 窗口、GDI 对象与区域都在本线程创建和销毁。
     unsafe {
         let class_name = wide("cpui-desktop-toast");
-        let window_title = wide("cpui-desktop");
+        let window_title = wide("ListDesk");
         let instance = GetModuleHandleW(ptr::null());
         let class = WNDCLASSW {
             lpfnWndProc: Some(toast_wndproc),
@@ -356,7 +358,7 @@ fn wide(text: &str) -> Vec<u16> {
 
 fn run() {
     let class_name = wide("cpui-desktop-tray");
-    let title = wide("cpui-desktop");
+    let title = wide("ListDesk");
     // SAFETY: 空模块句柄表示当前进程；只读取，不转移所有权。
     let instance = unsafe { GetModuleHandleW(ptr::null()) };
     let class = WNDCLASSW {
@@ -390,9 +392,15 @@ fn run() {
         return;
     }
     TRAY_HWND.store(hwnd as isize, Ordering::Release);
-    // SAFETY: IDI_APPLICATION 是系统自带图标；空实例表示共享资源。
-    let icon = unsafe { LoadIconW(ptr::null_mut(), IDI_APPLICATION) };
-    let tip = wide("cpui-desktop 桌面");
+    // SAFETY: 图标随 exe 一起嵌入，资源 ID 固定；加载失败时退回系统默认图标。
+    let icon = unsafe { LoadIconW(instance, ICON_ID as *const u16) };
+    let icon = if icon.is_null() {
+        // SAFETY: IDI_APPLICATION 是系统自带图标；空实例表示共享资源。
+        unsafe { LoadIconW(ptr::null_mut(), IDI_APPLICATION) }
+    } else {
+        icon
+    };
+    let tip = wide("列桌 ListDesk");
     let mut data = tray_identity(hwnd);
     data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_GUID;
     data.uCallbackMessage = TRAY_CALLBACK;
@@ -401,7 +409,17 @@ fn run() {
         *slot = *unit;
     }
     // SAFETY: data 已填好，HICON 与 hWnd 都有效。
-    let added = unsafe { Shell_NotifyIconW(NIM_ADD, &data) } != 0;
+    let mut added = unsafe { Shell_NotifyIconW(NIM_ADD, &data) } != 0;
+    if !added {
+        // 上一个进程被强杀时，Explorer 可能还挂着同一 GUID 的图标，再添加会因身份重复失败。
+        // 先按同一身份删掉残留项再重加，图标就不会因为一次异常退出而彻底消失。
+        // SAFETY: 同一份身份数据，删除只读取它。
+        unsafe {
+            Shell_NotifyIconW(NIM_DELETE, &data);
+        }
+        // SAFETY: 同上。
+        added = unsafe { Shell_NotifyIconW(NIM_ADD, &data) } != 0;
+    }
     log(&format!("add icon={added} icon={icon:?}"));
     if !added {
         // SAFETY: 窗口由本线程创建，尚未进入消息循环。
@@ -458,7 +476,7 @@ unsafe extern "system" fn tray_wndproc(
         if let Some(waker) = WAKER.get() {
             waker.wake();
         }
-        show_toast("cpui-desktop", "已在运行，桌面由正在运行的实例接管。");
+        show_toast("列桌 ListDesk", "已在运行，桌面由正在运行的实例接管。");
         return 0;
     }
     match umsg {

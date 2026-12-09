@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="256" height="256">
+  <title>列桌 ListDesk</title>
+  <rect x="5" y="7" width="54" height="50" rx="8" fill="#2D6CB5"/>
+  <rect x="11" y="15" width="7" height="7" rx="1.5" fill="#FFFFFF"/>
+  <rect x="22" y="17" width="26" height="3" rx="1.5" fill="#FFFFFF" opacity="0.85"/>
+  <rect x="11" y="25" width="7" height="7" rx="1.5" fill="#FFFFFF"/>
+  <rect x="22" y="27" width="30" height="3" rx="1.5" fill="#FFFFFF" opacity="0.85"/>
+  <rect x="9" y="36" width="46" height="10" rx="2" fill="#F0A63C"/>
+  <rect x="11" y="37.5" width="7" height="7" rx="1.5" fill="#FFFFFF"/>
+  <rect x="22" y="38.5" width="24" height="3" rx="1.5" fill="#FFFFFF"/>
+  <rect x="11" y="48.5" width="7" height="7" rx="1.5" fill="#FFFFFF"/>
+  <rect x="22" y="50" width="20" height="3" rx="1.5" fill="#FFFFFF" opacity="0.85"/>
+</svg>

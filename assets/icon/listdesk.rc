@@ -1,0 +1,32 @@
+#include <winver.h>
+
+// 资源 ID 1 供托盘与 exe 共用；见 src/tray.rs 的 ICON_ID。
+1 ICON "listdesk.ico"
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION    0,1,0,0
+ PRODUCTVERSION 0,1,0,0
+ FILEFLAGSMASK  0x3fL
+ FILEFLAGS      0x0L
+ FILEOS         VOS__WINDOWS32
+ FILETYPE       VFT_APP
+ FILESUBTYPE    VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "CompanyName", "ListDesk"
+            VALUE "FileDescription", "ListDesk"
+            VALUE "FileVersion", "0.1.0.0"
+            VALUE "InternalName", "ListDesk"
+            VALUE "OriginalFilename", "ListDesk.exe"
+            VALUE "ProductName", "ListDesk"
+            VALUE "ProductVersion", "0.1.0.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

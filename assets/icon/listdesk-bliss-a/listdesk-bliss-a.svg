@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <title>列桌 ListDesk - Bliss 融合</title>
+  <defs>
+    <clipPath id="clip"><rect x="6" y="8" width="52" height="48" rx="10"/></clipPath>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1E4D8C"/>
+      <stop offset="0.84" stop-color="#8EC5ED"/>
+    </linearGradient>
+  </defs>
+  <g clip-path="url(#clip)">
+  <rect x="6" y="8" width="52" height="48" fill="url(#sky)"/>
+  <path d="M6 46 Q20 31 58 41 L58 56 L6 56 Z" fill="#6DAE3C"/>
+  <rect x="16" y="17" width="32" height="6" rx="3" fill="#FFFFFF"/>
+  <rect x="16" y="29" width="20" height="6" rx="3" fill="#FFFFFF"/>
+  <rect x="16" y="41" width="27" height="6" rx="3" fill="#FFFFFF"/>
+  </g>
+</svg>
