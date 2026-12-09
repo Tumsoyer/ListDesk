@@ -11,14 +11,17 @@ use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUn
 use windows::Win32::UI::Controls::IImageList;
 use windows::Win32::UI::Shell::Common::{ITEMIDLIST, STRRET};
 use windows::Win32::UI::Shell::{
-    IShellFolder, SHCONTF_FOLDERS, SHCONTF_NONFOLDERS, SHGDN_FORPARSING, SHGDN_NORMAL,
-    SHGetDesktopFolder, SHGetImageList, SHIL_EXTRALARGE, SHIL_JUMBO, SHIL_LARGE, SHIL_SMALL,
-    StrRetToBufW,
+    IShellFolder, SHCONTF_FOLDERS, SHCONTF_INCLUDEHIDDEN, SHCONTF_NONFOLDERS, SHGDN_FORPARSING,
+    SHGDN_NORMAL, SHGetDesktopFolder, SHGetImageList, SHIL_EXTRALARGE, SHIL_JUMBO, SHIL_LARGE,
+    SHIL_SMALL, StrRetToBufW,
 };
 use windows_sys::Win32::Foundation::{ERROR_SUCCESS, HANDLE, HWND};
 use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC,
     DeleteObject, GetDC, ReleaseDC,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM, GetFileAttributesW, INVALID_FILE_ATTRIBUTES,
 };
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
@@ -122,11 +125,12 @@ fn known_folder(id: &windows_sys::core::GUID) -> Option<PathBuf> {
 
 /// 枚举桌面命名空间：用户桌面、公共桌面与「此电脑 / 网络 / 回收站」等虚拟项一次取全。
 /// `icon_size` 为列表当前档位的图标边长，重新枚举即可换一套图标。
-pub fn load(icon_size: u32) -> Vec<ShellItem> {
+/// `show_hidden` 为假时隐藏隐藏项；为真时显示隐藏项，但仍排除桌面配置这类隐藏系统文件。
+pub fn load(icon_size: u32, show_hidden: bool) -> Vec<ShellItem> {
     // SAFETY: COM 只在本函数内成对初始化；枚举出的 PIDL 逐个释放。
     let mut items = unsafe {
         let initialized = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
-        let items = enumerate_desktop(icon_size);
+        let items = enumerate_desktop(icon_size, show_hidden);
         if initialized {
             CoUninitialize();
         }
@@ -135,6 +139,7 @@ pub fn load(icon_size: u32) -> Vec<ShellItem> {
     if items.is_empty() {
         items = load_folders(icon_size);
     }
+    items.retain(|item| visible_on_desktop(&item.path, show_hidden));
     add_virtual_items(&mut items, icon_size);
     items.sort_by(|a, b| {
         b.is_dir
@@ -142,6 +147,24 @@ pub fn load(icon_size: u32) -> Vec<ShellItem> {
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
     items
+}
+
+/// 按资源管理器的默认规则决定桌面项是否可见：隐藏项需显式开启，
+/// 隐藏且带系统属性的文件（如 desktop.ini）始终不显示。
+fn visible_on_desktop(path: &Path, show_hidden: bool) -> bool {
+    if path.to_string_lossy().starts_with("::") {
+        return true;
+    }
+    // SAFETY: path 是本进程持有的合法路径，转换为以 NUL 结尾的宽字符后只读。
+    let attrs = unsafe { GetFileAttributesW(wide(path).as_ptr()) };
+    if attrs == INVALID_FILE_ATTRIBUTES {
+        return true;
+    }
+    let hidden = attrs & FILE_ATTRIBUTE_HIDDEN != 0;
+    if !hidden {
+        return true;
+    }
+    show_hidden && attrs & FILE_ATTRIBUTE_SYSTEM == 0
 }
 
 /// 按指定依据排序；文件夹始终在前，同值时按名称不区分大小写。
@@ -276,12 +299,15 @@ fn virtual_item(clsid: &str, icon_size: u32) -> Option<ShellItem> {
     })
 }
 
-unsafe fn enumerate_desktop(icon_size: u32) -> Vec<ShellItem> {
+unsafe fn enumerate_desktop(icon_size: u32, show_hidden: bool) -> Vec<ShellItem> {
     // SAFETY: 调用方保证 COM 已初始化；所有 shell 指针都在本轮释放。
     let Ok(desktop) = (unsafe { SHGetDesktopFolder() }) else {
         return Vec::new();
     };
-    let flags = (SHCONTF_FOLDERS.0 | SHCONTF_NONFOLDERS.0) as u32;
+    let mut flags = (SHCONTF_FOLDERS.0 | SHCONTF_NONFOLDERS.0) as u32;
+    if show_hidden {
+        flags |= SHCONTF_INCLUDEHIDDEN.0 as u32;
+    }
     let mut enumerator = None;
     // SAFETY: desktop 有效，enumerator 是本栈变量。
     let hr = unsafe {

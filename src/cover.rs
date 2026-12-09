@@ -56,6 +56,8 @@ static REPAIRING: AtomicBool = AtomicBool::new(false);
 static ORIGINAL_WNDPROC: AtomicIsize = AtomicIsize::new(0);
 /// 事件钩子只置位，真正的 SetWindowPos 在钩子线程里合并后执行。
 static NEEDS_REINSERT: AtomicBool = AtomicBool::new(false);
+/// 覆盖窗口已找到并完成首次层级校正；桌面列表从此处于可见位置。
+static READY: AtomicBool = AtomicBool::new(false);
 
 type WndProc = unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT;
 
@@ -249,6 +251,11 @@ fn eq_ascii(units: &[u16], text: &str) -> bool {
     units.len() == text.len() && units.iter().zip(text.encode_utf16()).all(|(a, b)| *a == b)
 }
 
+/// 覆盖窗口是否已就位；启动提示据此判断桌面是否已切换为列表视图。
+pub fn is_ready() -> bool {
+    READY.load(Ordering::Acquire)
+}
+
 /// 桌面宿主上方紧邻的窗口。把覆盖窗口插到它后面，结果就是「桌面之上、普通窗口之下」；
 /// 直接插在宿主后面会落到宿主下方，被原生桌面挡住。
 fn window_above_host(host: HWND) -> HWND {
@@ -368,6 +375,10 @@ pub fn attach_and_watch(stop: Arc<AtomicBool>) {
         return;
     }
     reinsert(hwnd);
+    // SAFETY: hwnd 是本进程有效窗口，只查询可见状态。
+    if unsafe { IsWindowVisible(hwnd) } != 0 {
+        READY.store(true, Ordering::Release);
+    }
 
     // SAFETY: 回调无捕获、只置原子位；OUTOFCONTEXT 回调发生在注册线程的消息队列。
     let hook = unsafe {

@@ -141,6 +141,8 @@ pub struct DesktopApp {
     quit: Arc<AtomicBool>,
     repair: Arc<AtomicBool>,
     write_flag: Arc<AtomicBool>,
+    show_hidden_flag: Arc<AtomicBool>,
+    painted: Arc<AtomicBool>,
     tray_started: bool,
     waker: Option<Waker>,
     notified: bool,
@@ -194,6 +196,8 @@ impl DesktopApp {
             quit: Arc::new(AtomicBool::new(false)),
             repair: Arc::new(AtomicBool::new(false)),
             write_flag: Arc::new(AtomicBool::new(settings.write)),
+            show_hidden_flag: Arc::new(AtomicBool::new(settings.show_hidden)),
+            painted: Arc::new(AtomicBool::new(false)),
             tray_started: false,
             waker: None,
             notified: false,
@@ -229,7 +233,7 @@ impl DesktopApp {
         let icon_px = (self.settings.icon_size.icon_px() as f32 * scale)
             .round()
             .max(1.0) as u32;
-        self.items = shell_items::load(icon_px);
+        self.items = shell_items::load(icon_px, self.settings.show_hidden);
         shell_items::sort_items(
             &mut self.items,
             self.settings.sort,
@@ -1084,6 +1088,13 @@ impl App for DesktopApp {
                 self.cut_paths.clear();
             }
         }
+        let show_hidden = self
+            .show_hidden_flag
+            .load(std::sync::atomic::Ordering::Acquire);
+        if show_hidden != self.settings.show_hidden {
+            self.settings.show_hidden = show_hidden;
+            self.refresh();
+        }
         let size = ui.window_size();
         if size != self.window_size {
             self.window_size = size;
@@ -1265,15 +1276,29 @@ impl App for DesktopApp {
                 Color::hex(0xffffff)
             };
             let ink = if cut { ink.alpha(0.4) } else { ink };
-            // 浅色壁纸上也要看得清：四周加一圈深色描边，再画主文字。
+            // 浅色壁纸上也要看得清：极淡的一圈描边加右下方投影，接近系统桌面的柔和效果。
             let shadow = if cut {
-                Color::hex(0x000000).alpha(0.3)
+                Color::hex(0x000000).alpha(0.10)
             } else {
-                Color::hex(0x000000).alpha(0.85)
+                Color::hex(0x000000).alpha(0.16)
             };
-            for (dx, dy) in [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0), (1.0, 1.0)] {
+            for (dx, dy) in [
+                (-1.0, 0.0),
+                (1.0, 0.0),
+                (0.0, -1.0),
+                (0.0, 1.0),
+                (-1.0, -1.0),
+                (1.0, -1.0),
+                (-1.0, 1.0),
+            ] {
                 frame.text(font, (text_x + dx, baseline + dy), &item.name, shadow, clip);
             }
+            let drop = if cut {
+                Color::hex(0x000000).alpha(0.25)
+            } else {
+                Color::hex(0x000000).alpha(0.50)
+            };
+            frame.text(font, (text_x + 1.0, baseline + 1.0), &item.name, drop, clip);
             frame.text(font, (text_x, baseline), &item.name, ink, clip);
             if self
                 .renaming
@@ -1386,6 +1411,8 @@ impl App for DesktopApp {
                 self.rename_hit = Some((Rect::new(text_x, box_y, box_width, box_height), offsets));
             }
         }
+        self.painted
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 
     fn update(&mut self, app: &mut AppControl<'_>) {
@@ -1398,6 +1425,7 @@ impl App for DesktopApp {
                 Arc::clone(&self.quit),
                 Arc::clone(&self.repair),
                 Arc::clone(&self.write_flag),
+                Arc::clone(&self.show_hidden_flag),
             );
             self.tray_started = true;
         }
@@ -1417,6 +1445,18 @@ impl App for DesktopApp {
             app.open_window(Window::MAIN, cover::options());
             let stop = Arc::clone(&self.stop);
             std::thread::spawn(move || cover::attach_and_watch(stop));
+            let painted = Arc::clone(&self.painted);
+            std::thread::spawn(move || {
+                // 覆盖层插到桌面宿主上方且至少画出过一帧，才提示启动成功。
+                while !(cover::is_ready()
+                    && painted.load(std::sync::atomic::Ordering::Acquire))
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                // 留一点时间让首帧真正呈现到屏幕。
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                tray::notify("cpui-desktop", "已启动，桌面已切换为列表视图。");
+            });
             self.refresh();
             if let Some(waker) = &self.waker {
                 self.watch = shell_items::desktop_dirs()
