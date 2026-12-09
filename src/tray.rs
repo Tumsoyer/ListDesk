@@ -78,10 +78,6 @@ static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
 static TRAY_ICON: AtomicIsize = AtomicIsize::new(0);
 /// 当前这一轮重试已经尝试过的次数。
 static TRAY_RETRY: AtomicU32 = AtomicU32::new(0);
-/// 托盘图标是否已经添加到任务栏；气泡通知依赖它。
-static ICON_READY: AtomicBool = AtomicBool::new(false);
-/// 图标就绪前收到的气泡通知，添加成功后补发。
-static PENDING_NOTIFY: Mutex<Option<(String, String)>> = Mutex::new(None);
 /// 第二个副本通知运行实例用的跨进程消息号。
 static RUNNING_MESSAGE: OnceLock<u32> = OnceLock::new();
 /// Explorer 重启后广播的消息号；收到后必须重新添加图标。
@@ -180,7 +176,7 @@ fn add_icon(data: &NOTIFYICONDATAW) -> bool {
     true
 }
 
-/// 按当前图标句柄尝试添加托盘图标；成功后就绪、停掉重试并补发缓存的气泡。
+/// 按当前图标句柄尝试添加托盘图标；成功后停掉重试。
 fn try_add_icon(hwnd: HWND) -> bool {
     let icon = TRAY_ICON.load(Ordering::Acquire) as HICON;
     if icon.is_null() {
@@ -190,13 +186,11 @@ fn try_add_icon(hwnd: HWND) -> bool {
     if !add_icon(&data) {
         return false;
     }
-    ICON_READY.store(true, Ordering::Release);
     TRAY_RETRY.store(0, Ordering::Release);
     // SAFETY: hwnd 是托盘消息窗口，定时器由本线程设置。
     unsafe {
         KillTimer(hwnd, TRAY_RETRY_TIMER);
     }
-    flush_notify();
     true
 }
 
@@ -215,24 +209,9 @@ fn tray_data(hwnd: HWND, icon: HICON) -> NOTIFYICONDATAW {
     data
 }
 
-/// 图标就绪后补发缓存的一条气泡通知。
-fn flush_notify() {
-    if let Ok(mut pending) = PENDING_NOTIFY.lock() {
-        if let Some((title, text)) = pending.take() {
-            show_toast(&title, &text);
-        }
-    }
-}
-
-/// 通过托盘图标弹出气泡提示；图标尚未就绪时先缓存，添加后补发。
-/// 系统通知被关闭时 Shell_NotifyIcon 的气泡会被静默丢弃，这里改为自绘提示。
+/// 通过托盘弹出气泡提示。气泡是自绘窗口，不依赖托盘图标是否添加成功：
+/// 图标加载失败时也要能提示，否则用户既看不到图标也收不到任何反馈。
 pub fn notify(title: &str, text: &str) {
-    if !ICON_READY.load(Ordering::Acquire) {
-        if let Ok(mut pending) = PENDING_NOTIFY.lock() {
-            *pending = Some((title.to_owned(), text.to_owned()));
-        }
-        return;
-    }
     show_toast(title, text);
 }
 
@@ -541,7 +520,6 @@ fn run() {
     unsafe {
         Shell_NotifyIconW(NIM_DELETE, &tray_identity(hwnd));
     }
-    ICON_READY.store(false, Ordering::Release);
     TRAY_ICON.store(0, Ordering::Release);
     TRAY_HWND.store(0, Ordering::Release);
 }
@@ -560,7 +538,6 @@ unsafe extern "system" fn tray_wndproc(
     }
     // Explorer 重启后托盘被清空，必须重新添加；否则任务栏里再也看不到图标。
     if umsg == taskbar_created() {
-        ICON_READY.store(false, Ordering::Release);
         if !try_add_icon(hwnd) {
             TRAY_RETRY.store(0, Ordering::Release);
             // SAFETY: hwnd 是本线程的消息窗口，定时器只投递给本线程。
