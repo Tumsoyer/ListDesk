@@ -1480,7 +1480,8 @@ impl App for DesktopApp {
             self.started = true;
             app.open_window(Window::MAIN, cover::options());
             let stop = Arc::clone(&self.stop);
-            std::thread::spawn(move || cover::attach_and_watch(stop));
+            let waker = app.waker();
+            std::thread::spawn(move || cover::attach_and_watch(stop, waker));
             let painted = Arc::clone(&self.painted);
             std::thread::spawn(move || {
                 // 覆盖层插到桌面宿主上方且至少画出过一帧，才提示启动成功。

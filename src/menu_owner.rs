@@ -86,7 +86,7 @@ const ARROW_RIGHT_GAP: f32 = 9.0;
 /// 线条式子菜单箭头的水平宽度、垂直高度与线宽（100% DPI）。
 const ARROW_LINE_WIDTH: f32 = 4.0;
 const ARROW_LINE_HEIGHT: f32 = 8.0;
-const ARROW_STROKE: f32 = 1.5;
+const ARROW_STROKE: f32 = 1.0;
 /// 菜单内容区上下边缘的目标留白（100% DPI），与悬停泡泡左右内缩加边框后一致。
 const EDGE_INSET: f32 = 6.0;
 /// 桌面空白右键菜单的宽度放大比例；文字左侧偏移保持不变。
@@ -536,6 +536,15 @@ fn edge_inset(session: &Session, layout: &MenuLayout, id: usize, entry: &Entry) 
     (lead, trail)
 }
 
+/// 行的实际高度：首项加下移量、末项加上收量，与 `measure` 交给系统的高度一致。
+///
+/// 绘制侧必须用同一个高度推进行位置，否则多出来的高度会全部堆到窗口底部，
+/// 表现为末项下方留白明显大于顶部。
+fn row_height(session: &Session, layout: &MenuLayout, id: usize, entry: &Entry) -> i32 {
+    let (lead, trail) = edge_inset(session, layout, id, entry);
+    entry.height + lead + trail
+}
+
 /// 行的内容区：首项下移、末项上收各 `extra` 像素，用于悬停泡泡、文字、勾选与箭头。
 fn content_rect(
     session: &Session,
@@ -585,8 +594,7 @@ fn measure(item: &mut MEASUREITEMSTRUCT) {
             Some(layout) if layout.wide => widened_item_width(base, px(scale, extra)),
             _ => base,
         };
-        let (lead, trail) = edge_inset(session, layout?, entry_id, entry);
-        Some((width, entry.height + lead + trail))
+        Some((width, row_height(session, layout?, entry_id, entry)))
     });
     if let Some((width, height)) = computed {
         item.itemWidth = width.max(1) as u32;
@@ -686,15 +694,16 @@ fn row_rect(session: &Session, layout: &MenuLayout, width: i32, id: usize) -> Op
     let mut top = px(scale, ITEM_TOP);
     for item in &layout.items {
         let entry = session.entries.get(item.saturating_sub(1))?;
+        let height = row_height(session, layout, *item, entry);
         if *item == id {
             return Some(RECT {
                 left,
                 top,
                 right,
-                bottom: top + entry.height,
+                bottom: top + height,
             });
         }
-        top += entry.height;
+        top += height;
     }
     None
 }
@@ -910,17 +919,18 @@ fn paint_arrows(window: HWND) {
                 let Some(entry) = session.entries.get(id.saturating_sub(1)) else {
                     break;
                 };
+                let height = row_height(session, layout, *id, entry);
                 if entry.submenu {
                     let row = RECT {
                         left: px(scale, ITEM_LEFT),
                         top,
                         right: width - px(scale, ITEM_LEFT),
-                        bottom: top + entry.height,
+                        bottom: top + height,
                     };
                     let content = content_rect(session, layout, *id, entry, &row);
                     draw_submenu_arrow(dc, &content, scale);
                 }
-                top += entry.height;
+                top += height;
             }
             ReleaseDC(window, dc);
         }
@@ -956,14 +966,15 @@ fn render(session: &Session, layout: &MenuLayout, dc: *mut c_void, width: i32, h
             let Some(entry) = session.entries.get(id.saturating_sub(1)) else {
                 continue;
             };
+            let height = row_height(session, layout, *id, entry);
             let row = RECT {
                 left,
                 top,
                 right,
-                bottom: top + entry.height,
+                bottom: top + height,
             };
             draw_row(session, layout, target, &row, *id, entry, layout.hot == Some(*id));
-            top += entry.height;
+            top += height;
         }
     });
 }
