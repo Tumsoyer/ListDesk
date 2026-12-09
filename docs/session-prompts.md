@@ -15,9 +15,9 @@
 不打开文件管理器，不复用任何旧项目的代码、crate、路径或模块。
 
 先读 docs/AGENTS.md，再按 docs/README.md 的索引读本次任务需要的文档。
-产品与交互相关的任务必须读 docs/product-design.md；docs/history/ 只是旧文档快照，
-其中 standalone-desktop-product.md 的产品设计部分是 product-design.md 的来源，
-其余内容可作为踩坑参考，不是实现规格。
+产品与交互相关的任务必须读 docs/product-design.md；docs/history/development-history.md
+记录本项目自己的开发历程、关键决策与真机问题，遇到同类问题时可回看踩坑经过，
+它是历史记录，不是实现规格。
 回答用中文；版本、HEAD、依赖和产物信息一律现场读取，不照抄提示词里的数字。
 
 红线（完整约定见 docs/AGENTS.md）：
@@ -55,9 +55,9 @@ Win32 层在本项目内从头实现。只做 x64，不 push。
    工作区若有改动先报告，不要覆盖。
 
 先读 docs/AGENTS.md、docs/product-design.md 和 docs/README.md。
-产品行为、界面规格与验收按 docs/product-design.md 执行；docs/history/standalone-desktop-product.md
-的产品设计部分是它的来源，需要溯源时再回看原文。旧文档里的 crate 名、文件路径、设置项和命令都不适用，
-其余内容只用来识别「换框架也不会自动消失」的纯 Win32 问题。
+产品行为、界面规格与验收按 docs/product-design.md 执行；docs/history/development-history.md
+记录本项目在层级、菜单、DPI 与内存上的取舍和踩坑经过，遇到同类问题时回看。
+实现约定以 docs/AGENTS.md 为准。
 
 技术基线（代码里再确认）：
 - CPUI 0.1.x，Apache 2.0，winit + softbuffer 在 CPU 上光栅化，无 GPU 上下文；Windows 10 已验证。
@@ -117,14 +117,14 @@ M4 成品：release 构建、README 使用说明、便携包目录、SHA-256、�
   而 cover 靠改写 `WM_WINDOWPOSCHANGING` 的 `hwndInsertAfter` 固定窗口层级；两者能否共存在实测前不成立。
 - **`ui()` 不是事件处理器**：每帧可能执行两次，第二次不报告交互；副作用放到 `App::update`
   或后台线程。
-- **原生菜单不是 CPUI 的 ContextMenu**：桌面右键必须走 `IContextMenu` / `TrackPopupMenu`，
-  否则「新建 / 打开方式 / 属性」不会出现。
+- **右键菜单不是 CPUI 的 ContextMenu**：CPUI 的 `ContextMenu` 是自绘控件，拿不到原生条目。
+  本项目用 `TrackPopupMenu` 弹出、命令集自己维护、`WM_MEASUREITEM` / `WM_DRAWITEM` 自绘；
+  改走 `IContextMenu` 会让桌面项的「重命名」依赖不存在的视图，空白菜单还会同步加载第三方扩展。
 - **托盘、全局热键、单实例在 CPUI 0.1 里没有**：不要写「自带」的文档。
-- **性能数字要现场测**：官方数据来自 Apple M4 Pro，旧文档里的实测值也不是本项目数据，
-  只能当目标量级参考，不能照抄进本项目文档。
-- **产品设计与实现源码要分开看**：产品设计取 `docs/product-design.md`（源自 `history/standalone-desktop-product.md`），
-  但旧文档里的 crate 名、命令行、配置目录和实测数字不能带入本项目代码或文档。
-- **旧项目只留在 `history/`**：不要从旧文档里复制 crate 名、路径和设置项到本项目代码。
+- **性能数字要现场测**：CPUI 官方数据来自 Apple M4 Pro，不能当成本项目数据，也不能照抄进文档。
+- **产品规格与开发脉络分开看**：产品行为取 `docs/product-design.md`，
+  历史决策与踩坑见 `docs/history/development-history.md`；
+  两者都不提供可复制的 crate 名、路径或设置项。
 - **许可证**：CPUI 是 Apache 2.0；分发时保留 LICENSE 与 NOTICE。
 
 ---
