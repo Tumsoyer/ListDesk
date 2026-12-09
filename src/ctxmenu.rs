@@ -201,6 +201,8 @@ fn show_background_menu(
     // 菜单仍是原生弹出菜单，项改为自绘只为把每行调高 6px。
     let raw = menu.0 as isize;
     menu_owner::begin(owner.0 as isize);
+    // 桌面空白菜单内容较长，宽度在原生基础上加宽 15%，文字左侧偏移保持不变。
+    menu_owner::set_wide(raw);
     if can_undo {
         menu_owner::add_item(raw, CMD_UNDO_DELETE, "撤销删除", false, false);
     }
