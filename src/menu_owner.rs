@@ -1045,10 +1045,9 @@ fn draw(item: &DRAWITEMSTRUCT) {
         } else if item.itemAction & ODA_SELECT != 0 && layout.hot == Some(item.itemData) {
             layout.hot = None;
         }
-        // 该菜单窗口第一次绘制时整窗重绘一次，之后只重绘当前行。
-        Some((menu, layout.window.is_none()))
+        Some(menu)
     });
-    let Some((menu, first)) = prepared else {
+    let Some(menu) = prepared else {
         return;
     };
     // SAFETY: hDC 属于菜单窗口的客户区 DC，可反查其窗口。
@@ -1057,15 +1056,20 @@ fn draw(item: &DRAWITEMSTRUCT) {
         return;
     }
     let window_isize = window as isize;
-    // 首次看到该菜单窗口时绑定，并申请 DWM 小圆角。
-    let needs_rounding = SESSION.with(|slot| {
+    // 窗口句柄变化时重新绑定、装子类并重新申请圆角。
+    //
+    // 子菜单关闭后再次打开，Windows 会创建新的菜单窗口；若只记住第一次的句柄，
+    // 后续窗口既拿不到圆角，也收不到箭头补画消息，表现为「多开几次二级菜单就变直角」。
+    let (first, needs_rounding) = SESSION.with(|slot| {
         let mut slot = slot.borrow_mut();
         let Some(session) = slot.as_mut() else {
-            return false;
+            return (false, false);
         };
         let layout = menu_layout(session, menu);
-        if layout.window.is_none() {
+        let first = layout.window != Some(window_isize);
+        if first {
             layout.window = Some(window_isize);
+            layout.rounded = false;
             // SAFETY: 菜单窗口属于本线程；保存原过程后再换上子类过程，只做绘制补正。
             unsafe {
                 layout.original = SetWindowLongPtrW(
@@ -1075,11 +1079,12 @@ fn draw(item: &DRAWITEMSTRUCT) {
                 );
             }
         }
-        if layout.window == Some(window_isize) && !layout.rounded {
+        let needs_rounding = !layout.rounded;
+        if needs_rounding {
             layout.rounded = true;
-            return true;
         }
-        false
+        // 新窗口的第一次绘制要整窗重绘，否则只有当前行有内容。
+        (first, needs_rounding)
     });
     let mut window_rect = RECT::default();
     // SAFETY: window 有效。
