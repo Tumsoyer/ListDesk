@@ -10,6 +10,9 @@ Windows x64 上的独立桌面进程。用 CPUI 以纯 CPU 绘制桌面层：壁
 都由本进程绘制；不打开文件管理器窗口，不注册默认文件管理器，不修改 Explorer 的 shell 注册表项。
 覆盖窗口与 Explorer 桌面共存，退出后桌面恢复原样。
 
+产品对外名称是「列桌 ListDesk」。exe 文件名、任务管理器显示名、托盘提示与气泡标题都用它；
+`cpui-desktop` 只作为工程代号保留在 crate 名、内部窗口类名、互斥体名与调试日志中。
+
 ## 文档规范
 
 - 只维护 `docs/AGENTS.md`、`docs/product.md`、`docs/development.md` 三份文档；不要新增零散文档。
@@ -19,11 +22,12 @@ Windows x64 上的独立桌面进程。用 CPUI 以纯 CPU 绘制桌面层：壁
 
 ## 目录
 
-- `src/`：全部实现，模块职责见 `development.md`。
+- `src/`：全部实现，模块职责见 `development.md`。开机启动只写当前用户 Run 项，不动系统级位置。
+- `assets/icon/`：ListDesk 图标（ICO/SVG/PNG）与用于嵌入资源的 `listdesk.rc`。
 - `docs/`：上面三份文档。
-- `dist/cpui-desktop/`：便携发布目录（`cpui-desktop.exe`、`README.md`、`SHA256SUMS.txt`、
-  `CPUI-LICENSE`、`CPUI-NOTICE`）；`dist/cpui-desktop-x64.zip` 是同样的内容打包。
-- 根目录 `README.md` 发布时复制进 `dist/cpui-desktop/`，两份保持一致。
+- `dist/ListDesk/`：便携发布目录（`ListDesk.exe`、`README.md`、`SHA256SUMS.txt`、
+  `CPUI-LICENSE`、`CPUI-NOTICE`）；`dist/ListDesk-x64.zip` 是同样的内容打包。
+- 根目录 `README.md` 发布时复制进 `dist/ListDesk/`，两份保持一致。
 
 ## 构建与验证
 
@@ -37,7 +41,7 @@ cargo build --release --offline
 - 涉及行为的功能改动补单元测试并跑 `cargo test --offline`。
 - 发布用 release 构建；profile 固定 fat LTO、strip、单 codegen unit、`panic = "abort"`。
 - 发布版是 Windows GUI 子系统，双击不出现控制台；调试构建保留 stderr。
-- **不要在本机直接运行 `cpui-desktop.exe`**：它会接管当前桌面。界面验证用离屏渲染、
+- **不要在本机直接运行 `ListDesk.exe`**：它会接管当前桌面。界面验证用离屏渲染、
   `PrintWindow` 抓帧或由用户在真机执行；布局与换算优先用纯函数单测覆盖。
 - 真机验证至少覆盖 100% 缩放与 4K 200%；层级必须在 Win+D、切换程序、开关菜单后实测。
 
@@ -45,8 +49,8 @@ cargo build --release --offline
 
 - 一个任务一个提交；提交信息用中文一句话说明结果。
 - 未经明确要求不 push，不改写历史。
-- 发布时按顺序：`check` → `test` → `build --release` → 更新 `dist/cpui-desktop/cpui-desktop.exe`、
-  `SHA256SUMS.txt` 与 `dist/cpui-desktop-x64.zip` → 同步根 `README.md` 与 dist 副本（含产物大小与 SHA-256）。
+- 发布时按顺序：`check` → `test` → `build --release` → 更新 `dist/ListDesk/ListDesk.exe`、
+  `SHA256SUMS.txt` 与 `dist/ListDesk-x64.zip` → 同步根 `README.md` 与 dist 副本（含产物大小与 SHA-256）。
 - 分发包必须保留 CPUI 的 `CPUI-LICENSE` 与 `CPUI-NOTICE`。
 
 ## 实现红线
@@ -64,10 +68,13 @@ cargo build --release --offline
 5. **右键菜单用 `TrackPopupMenu` + 自绘项**：命令集由本项目维护，`menu_owner` 处理
    `WM_MEASUREITEM` / `WM_DRAWITEM`。不要换回 `IContextMenu`：桌面项「重命名」会依赖不存在的视图，
    空白菜单会同步加载第三方 Shell 扩展、右键后转圈；也不要用 CPUI 的 `ContextMenu` 替代。
+   自绘只画当前行，整窗合图必须在 `WM_DRAWITEM` 之外做（宿主可能已把 DC 裁剪到该项矩形），
+   否则 Win10 上首次弹出会只剩底色、鼠标划进去才出文字。
 6. **坐标先分清逻辑与物理**：CPUI 用逻辑像素，系统指标与鼠标位置是物理像素。
    建窗口前把工作区按系统 DPI 换成逻辑尺寸；回退鼠标坐标按窗口 DPI 换算；菜单用 `ClientToScreen`。
    菜单行高、宽度、字号、分隔线按窗口所在显示器 DPI 同比缩放，行高基准是实测 22px。
 7. **设置只在内存**：不读写任何配置文件；开关全部放在托盘菜单与桌面右键菜单，重启恢复默认。
+   唯一例外是开机启动：它必须持久化，且只写当前用户的 `HKCU\...\Run` 值，默认关闭、可随时取消。
 8. **桌面视图是列表**：不实现图标网格、图标拖动、视图切换或文件搜索；不要为这些预留结构。
 9. **不碰 Explorer**：不结束 `explorer.exe`，不改 shell 注册表项，不注册成默认文件管理器。
 10. **不把第三方扩展拉回菜单**：桌面空白菜单只保留本项目能可靠执行的命令，右键立即弹出是刻意取舍。

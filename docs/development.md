@@ -2,7 +2,8 @@
 
 ## 技术基线
 
-- Rust edition 2024，`rust-version = 1.89`；二进制名 `cpui-desktop`，版本 `0.1.0`，不发布到 crates.io。
+- Rust edition 2024，`rust-version = 1.89`；二进制名 `ListDesk`，版本 `0.1.0`，不发布到 crates.io。
+  crate 名仍是工程代号 `cpui-desktop`，用户可见名称统一为「列桌 ListDesk」。
 - 绘制与窗口：`cpui 0.1.4`（启用 `jpeg` 特性），纯 CPU 光栅化。
 - Win32：`windows 0.62` 负责 shell / COM / GDI+ / DWM 等高层接口，`windows-sys 0.61` 负责
   窗口、注册表、线程、输入、剪贴板等底层调用。
@@ -18,17 +19,21 @@ CPUI 0.1.4 没有公开窗口句柄、显示器 API、系统托盘、全局热�
 
 `src/main.rs`：先 `single_instance::acquire()`；第二个副本调用 `tray::notify_running_instance()`
 请求运行实例弹气泡后返回。首个副本用默认设置启动
-`cpui::run_in_background(Options::new("cpui-desktop"), DesktopApp::new(settings))`。
+`cpui::run_in_background(Options::new("ListDesk"), DesktopApp::new(settings))`。
 
 `DesktopApp` 的 `update` 在首帧用 `app.open_window(Window::MAIN, cover::options())`
-打开覆盖窗口（标题 `cpui-desktop-cover`），随后：
+打开覆盖窗口（标题 `ListDesk`，同时用于进程内按标题枚举 HWND），随后：
 
 1. 起后台线程 `cover::attach_and_watch`：找到 HWND、安装窗口子类与 WinEvent 钩子并周期校正；
 2. 等 `cover::is_ready()` 后弹「已启动」气泡；
 3. 为用户桌面与公共桌面各起一个 `folderwatch`；
 4. 起 `wallpaper::watch`，并按当前窗口尺寸加载壁纸。
 
-之后主循环由 CPUI 驱动，没有定时轮询业务；后台线程只通过 `Waker` 唤醒界面。
+之后主循环由 CPUI 驱动；后台线程只通过 `Waker` 唤醒界面。唯一常态轮询是悬停提示：
+`start_hover_watch` 每 40ms 读 `cover::cursor_position()`，在 `relayout` 同步的命中快照上测试，
+停约 450ms 后在轮询线程调 `shell_items::info_tip`（按文件元数据组合类型、大小与修改日期，
+虚拟项给系统说明文字），拿到文本再唤醒绘制；命中变化、移出窗口或进入改名态即清除。位置避让由纯函数
+`tip_position` 计算并有单测。
 鼠标、键盘、右键与拖放先进入 `pending_*` 字段，在同一帧的 `update` 里处理并重绘，
 选中反馈不等待额外唤醒。退出由 `stop` 标志与 `Waker` 让主循环结束。
 
@@ -37,9 +42,10 @@ CPUI 0.1.4 没有公开窗口句柄、显示器 API、系统托盘、全局热�
 | 模块 | 职责 |
 |---|---|
 | `main.rs` | 单实例、默认设置、启动 CPUI 主循环 |
-| `desktop_app.rs` | 应用状态、输入分发、选择、改名、刷新、菜单动作、绘制、生命周期 |
+| `build.rs` | 编译资源脚本，把图标与版本信息嵌入 exe |
+| `desktop_app.rs` | 应用状态、输入分发、选择、改名、刷新、菜单动作、悬停提示轮询与绘制、生命周期 |
 | `cover.rs` | 覆盖窗口选项、HWND 查找、z-order 校正、DPI 与逻辑/物理坐标换算、鼠标回退位置 |
-| `shell_items.rs` | shell 命名空间枚举、图标提取、显示名、排序、打开、属性、删除、新建文档 |
+| `shell_items.rs` | shell 命名空间枚举、图标提取、显示名、排序、打开、属性、悬停信息提示、删除、新建文档 |
 | `layout.rs` | 纯函数列表布局：列宽、行位置、命中与选中移动 |
 | `ctxmenu.rs` | 三套菜单的命令集与弹出流程，菜单动作的 `Action` 枚举 |
 | `menu_owner.rs` | `MF_OWNERDRAW` 菜单外壳与项绘制、按显示器 DPI 的度量、DWM 圆角 |
@@ -47,8 +53,10 @@ CPUI 0.1.4 没有公开窗口句柄、显示器 API、系统托盘、全局热�
 | `folderwatch.rs` | `ReadDirectoryChangesW` 监视桌面目录并合并唤醒 |
 | `wallpaper.rs` | 壁纸路径、GDI+ 解码与缩放、注册表变化监视 |
 | `tray.rs` | `Shell_NotifyIcon`、托盘菜单、自绘气泡、二次启动通知 |
+| `autostart.rs` | 当前用户 Run 项的读取与写入、启动应用禁用标记的兼容 |
 | `settings.rs` | 进程内设置与三档图标常量 |
 | `single_instance.rs` | 会话级命名互斥体 |
+| `menu_lab.rs` | 调试用菜单实验台，只在调试构建编译、由 `--menu-lab` 启动 |
 
 ## 窗口与层级
 
@@ -110,9 +118,18 @@ CPUI 0.1.4 没有公开窗口句柄、显示器 API、系统托盘、全局热�
 - 子菜单重建后重新绑定绘制并再次申请圆角；箭头为 1 逻辑像素线宽的线条式折线，
   整窗重绘消除系统重复箭头。
 - 桌面空白菜单宽度在原生基础上加宽 15%，首末项留白对称。
+- 绘制时序：`WM_DRAWITEM` 里只画当前行 —— 宿主可能已把 DC 裁剪到该项矩形（Win10
+  主题菜单即如此），在其中整窗绘制等于只画了当前一行。整窗合图（外壳、全部行、
+  箭头）一律在回调之外做：`WM_DRAWITEM` 投递私有消息、`WM_PAINT` 在原过程之后补画、
+  并在窗口首次定尺寸时排 8 轮 20ms 的延迟合图兜底。合图是幂等的，重复绘制不可见。
 
 不要换回 `IContextMenu`：桌面项「重命名」会交给不存在的视图，空白菜单会同步加载
 第三方 Shell 扩展、右键后转圈。也不要换成 CPUI 的自绘 `ContextMenu`，它拿不到原生条目。
+
+排查菜单绘制时用 `set LISTDESK_MENU_LOG=1` 再启动，日志写到 `%TEMP%\listdesk-menu.log`，
+记录每次 `WM_DRAWITEM` 的窗口矩形、绑定/尺寸变化，以及菜单窗口收到的消息号。
+调试构建另有 `ListDesk.exe --menu-lab`（`LAB_MODE=plain|cover|cover-fg`）单独弹一个同款
+菜单，不必接管桌面就能抓帧。
 
 ## 托盘与单实例
 
@@ -121,6 +138,10 @@ CPUI 0.1.4 没有公开窗口句柄、显示器 API、系统托盘、全局热�
 - 气泡是自绘置顶窗口：`HTTRANSPARENT` 鼠标穿透、箭头光标、定时销毁。
 - 二次启动通知：第二个副本按消息窗口类名找到运行实例的隐藏窗口，投递注册消息，
   实例收到后弹「已在运行」气泡。
+- 开机启动：托盘菜单项每次弹出时从注册表读取勾选状态。勾选写入
+  `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 的 `ListDesk` 值（带引号的 exe 绝对路径），
+  取消则删除该值；系统「启动应用」页面里的禁用标记（`StartupApproved\Run`，首字节 3 为禁用）
+  会让菜单显示未启用，重新勾选时一并清除。切换结果用气泡反馈。
 - 退出走托盘或桌面空白菜单，置 `stop` 后 `Waker` 唤醒主循环结束；`tray::shutdown` 移除图标。
 
 ## 设置与生命周期
@@ -128,6 +149,7 @@ CPUI 0.1.4 没有公开窗口句柄、显示器 API、系统托盘、全局热�
 设置全部在内存，不读写配置文件：接管开关、写开关、三档图标、排序依据与方向、隐藏文件。
 默认开启接管与写操作、中图标、名称升序、不显示隐藏文件。关闭写开关只拦截改名、删除、
 粘贴、新建与拖入，选中、打开、复制、刷新不受影响。重启恢复默认。
+唯一持久化设置是开机启动，默认关闭，状态存在当前用户的 Run 项里。
 
 ## 构建、测试与发布
 
@@ -142,13 +164,18 @@ cargo build --release --offline
 界面行为用 `PrintWindow(hwnd, memdc, 2)` 抓帧验证；层级必须在 Win+D、切换程序、
 开关菜单后实测；内存用真机静置采样，区分启动解码峰值与静置常驻值。
 
-发布：`dist/cpui-desktop/` 放 exe、README、`SHA256SUMS.txt`、`CPUI-LICENSE`、`CPUI-NOTICE`；
-打包 `dist/cpui-desktop-x64.zip`；同步根 README 与 dist 副本的产物大小与 SHA-256。
+资源嵌入：`build.rs` 用 `embed-resource` 编译 `assets/icon/listdesk.rc`，把 ICO 与
+`VS_VERSION_INFO` 写进 exe。托盘按资源 ID 1 加载同一图标，加载失败才退回系统默认图标；
+任务管理器显示名来自 exe 文件名与版本信息中的 `FileDescription`。
+
+发布：`dist/ListDesk/` 放 exe、README、`SHA256SUMS.txt`、`CPUI-LICENSE`、`CPUI-NOTICE`；
+打包 `dist/ListDesk-x64.zip`；同步根 README 与 dist 副本的产物大小与 SHA-256。
 
 ## 调试
 
 - 层级：`CPUIDESKTOP_COVER_LOG=1`，日志写 `%TEMP%\cpui-desktop-cover.log`。
 - 键盘与剪贴板链路：`%TEMP%\cpui-desktop-actions.log`，只记动作，不记输入文本。
+- 菜单绘制：`LISTDESK_MENU_LOG=1`，日志写 `%TEMP%\listdesk-menu.log`。
 - 代码里 `#![allow(unsafe_code)]` 只开在 Win32 模块；新增 unsafe 尽量收在模块内的小函数，
   用 `// SAFETY:` 说明句柄与缓冲区生命周期。
 
@@ -160,4 +187,5 @@ cargo build --release --offline
 - 从 Explorer 反向粘贴、`Ctrl+X` 跨目录移动未真机验证。
 - 壁纸热切换后的跟随链路代码已接，尚未真机换壁纸确认。
 - 启动时间、8 小时稳定性采样、运行中修改缩放比例尚未验证。
-- Win10 的菜单圆角、悬停与箭头兼容实现已完成并有单测，仍待在 Win10 真机抓帧确认。
+- Win10 的菜单圆角、悬停与箭头兼容实现已完成并有单测；首帧缺文字的成因（首帧绘制被
+  裁剪或补刷覆盖）已按“逐行绘制 + 滞后整窗合图”处理，仍需 Win10 真机抓帧确认。
