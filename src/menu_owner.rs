@@ -20,29 +20,32 @@ use windows::Win32::Graphics::GdiPlus::{
     GpSolidFill, FillModeAlternate, PixelOffsetModeHalf, SmoothingModeAntiAlias, Status,
 };
 use windows::Win32::Graphics::Gdi::HDC as GdiHdc;
-use windows_sys::Win32::Foundation::{HWND, RECT, SIZE};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE,
     DWM_WINDOW_CORNER_PREFERENCE,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateFontIndirectW, DeleteObject, GetDC, GetDCEx, GetSysColor, GetTextExtentPoint32W,
-    ReleaseDC, SelectObject, WindowFromDC, COLOR_MENU, DCX_CACHE, DCX_WINDOW, DT_LEFT,
-    DT_SINGLELINE, DT_VCENTER, HGDIOBJ, HFONT,
+    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontIndirectW, CreateSolidBrush,
+    DeleteDC, DeleteObject, FillRect, GdiFlush, GetDC, GetDCEx, GetSysColor,
+    GetTextExtentPoint32W, ReleaseDC, SelectObject, WindowFromDC, COLOR_MENU, COLOR_MENUTEXT,
+    DCX_CACHE, DCX_WINDOW, DT_LEFT, DT_SINGLELINE, DT_VCENTER, HGDIOBJ, HFONT, SRCCOPY,
 };
 use windows_sys::Win32::UI::Controls::{
     CloseThemeData, DrawThemeBackground, DrawThemeText, GetThemePartSize, OpenThemeData, HTHEME,
     MC_CHECKMARKDISABLED, MC_CHECKMARKNORMAL, MENU_POPUPBACKGROUND, MENU_POPUPCHECK, MENU_POPUPITEM,
-    MENU_POPUPSEPARATOR, MENU_POPUPSUBMENU, MPI_DISABLED, MPI_NORMAL, MSM_DISABLED,
-    MSM_NORMAL, ODA_SELECT, ODS_SELECTED, ODT_MENU, TS_TRUE, DRAWITEMSTRUCT, MEASUREITEMSTRUCT,
+    MENU_POPUPSEPARATOR, MPI_DISABLED, MPI_NORMAL, ODA_SELECT, ODS_SELECTED, ODT_MENU, TS_TRUE,
+    DRAWITEMSTRUCT, MEASUREITEMSTRUCT,
 };
 use windows_sys::Win32::UI::HiDpi::{
     GetDpiForSystem, GetDpiForWindow, SystemParametersInfoForDpi,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetMenuItemCount, GetWindowRect, InsertMenuItemW, SystemParametersInfoW, HMENU,
-    MENUITEMINFOW, MFS_CHECKED, MFS_DISABLED, MFS_GRAYED, MFT_OWNERDRAW, MFT_SEPARATOR, MIIM_DATA,
-    MIIM_FTYPE, MIIM_ID, MIIM_STATE, MIIM_SUBMENU, NONCLIENTMETRICSW, SPI_GETNONCLIENTMETRICS,
+    CallWindowProcW, DefWindowProcW, GetMenuItemCount, GetWindowRect, InsertMenuItemW,
+    SetWindowLongPtrW, SystemParametersInfoW, GWLP_WNDPROC, HMENU, MENUITEMINFOW, MFS_CHECKED,
+    MFS_DISABLED, MFS_GRAYED, MFT_OWNERDRAW, MFT_SEPARATOR, MIIM_DATA, MIIM_FTYPE, MIIM_ID,
+    MIIM_STATE, MIIM_SUBMENU, NONCLIENTMETRICSW, PostMessageW, SPI_GETNONCLIENTMETRICS,
+    WNDPROC,
 };
 
 /// 原生菜单项高度（100% DPI 实测）。
@@ -69,23 +72,33 @@ const ITEM_TOP: f32 = 3.0;
 const TEXT_LEFT_OFFSET: f32 = 37.0;
 /// 勾选标记中心相对菜单项矩形左边缘的距离。
 const CHECK_CENTER: f32 = 15.5;
-/// 子菜单箭头部件右边缘距菜单项矩形右边缘的距离。
-const ARROW_RIGHT_GAP: f32 = 12.0;
 /// 原生悬停泡泡相对菜单项矩形的左右内缩（100% DPI 实测）。
 const HOVER_INSET: f32 = 5.0;
 /// 原生悬停泡泡的圆角半径（100% DPI 实测）。
 const HOVER_RADIUS: f32 = 4.0;
+/// 系统经典子菜单箭头的右边缘与行右边缘的距离（100% DPI 实测）。
+const ARROW_RIGHT_GAP: f32 = 9.0;
+/// 系统经典子菜单箭头的最大宽度与总高度（100% DPI 实测）。
+const ARROW_MAX_WIDTH: f32 = 4.0;
+const ARROW_HEIGHT: f32 = 7.0;
 
 const MENU_CLASS: [u16; 5] = [b'M' as u16, b'e' as u16, b'n' as u16, b'u' as u16, 0];
 const DWMWCP_ROUNDSMALL_VALUE: DWM_WINDOW_CORNER_PREFERENCE = 3;
+/// 菜单窗口的私有消息：本轮系统绘制完成后补画子菜单箭头。
+///
+/// 菜单窗口的绘制由 user32 在菜单消息循环内直接完成，不会给窗口过程派发
+/// `WM_PAINT`/`WM_MOUSEMOVE`，因此只能在 `WM_DRAWITEM` 里投递该消息，
+/// 等系统画完（可能已用高亮色画了箭头）再覆盖成菜单文字色。
+const WM_MENU_REPAINT_ARROW: u32 = 0x8000 + 0x51;
 
 /// 当前线程正在显示的菜单里的一项。
 struct Entry {
     text: Vec<u16>,
     checked: bool,
     disabled: bool,
-    submenu: bool,
     separator: bool,
+    /// 该项是否带子菜单（需要绘制右侧箭头）。
+    submenu: bool,
     menu: isize,
     /// 该行的绘制高度（像素，已按 DPI 缩放）。
     height: i32,
@@ -101,13 +114,13 @@ struct MenuLayout {
     hot: Option<usize>,
     /// 是否已申请 DWM 圆角。
     rounded: bool,
+    /// 菜单窗口的原子类过程；用于把系统消息原样转发。
+    original: isize,
 }
 
 /// 当前线程的菜单会话。
 struct Session {
     dpi: u32,
-    /// 当前 DPI 下原生菜单项高度（按 100% DPI 实测值同比缩放）。
-    item_height: i32,
     theme: HTHEME,
     font: HFONT,
     entries: Vec<Entry>,
@@ -270,11 +283,9 @@ pub fn begin(owner: isize) {
         unsafe { OpenThemeData(owner, MENU_CLASS.as_ptr()) }
     };
     // 原生弹窗项高不能用 SM_CYMENU（100% 下为 20，实际为 22），统一按实测值同比缩放。
-    let item_height = native_item_height(dpi);
     SESSION.with(|slot| {
         *slot.borrow_mut() = Some(Session {
             dpi,
-            item_height,
             theme,
             font,
             entries: Vec::new(),
@@ -309,6 +320,7 @@ fn menu_layout<'a>(session: &'a mut Session, menu: isize) -> &'a mut MenuLayout 
         window: None,
         hot: None,
         rounded: false,
+        original: 0,
     });
     session.menus.last_mut().unwrap()
 }
@@ -332,8 +344,8 @@ fn push_entry(
         text: text.encode_utf16().collect(),
         checked,
         disabled,
-        submenu,
         separator,
+        submenu,
         menu,
         height,
     });
@@ -517,41 +529,84 @@ fn check_rect(theme: HTHEME, dc: *mut c_void, row: &RECT, scale: f32, disabled: 
     })
 }
 
-fn arrow_rect(theme: HTHEME, dc: *mut c_void, row: &RECT, scale: f32, disabled: bool) -> Option<RECT> {
-    let state = if disabled { MSM_DISABLED } else { MSM_NORMAL };
-    let mut size = SIZE::default();
-    // SAFETY: 主题句柄与 DC 来自当前绘制消息。
+/// 在兼容位图上画完再一次性 BitBlt 到目标 DC，避免逐帧重绘闪烁。
+fn buffered(dc: *mut c_void, rect: &RECT, draw: impl FnOnce(*mut c_void, &RECT)) {
+    let width = rect.right - rect.left;
+    let height = rect.bottom - rect.top;
+    if width <= 0 || height <= 0 {
+        return;
+    }
+    // SAFETY: dc 来自本次菜单绘制；位图与内存 DC 都在本函数内创建并释放。
     unsafe {
-        if GetThemePartSize(theme, dc, MENU_POPUPSUBMENU, state, std::ptr::null(), TS_TRUE, &mut size) != 0 {
-            return None;
+        let memory = CreateCompatibleDC(dc);
+        if memory.is_null() {
+            draw(dc, rect);
+            return;
         }
+        let bitmap = CreateCompatibleBitmap(dc, width, height);
+        if bitmap.is_null() {
+            DeleteDC(memory);
+            draw(dc, rect);
+            return;
+        }
+        let previous = SelectObject(memory, bitmap as HGDIOBJ);
+        let local = RECT {
+            left: 0,
+            top: 0,
+            right: width,
+            bottom: height,
+        };
+        draw(memory, &local);
+        let _ = BitBlt(dc, rect.left, rect.top, width, height, memory, 0, 0, SRCCOPY);
+        SelectObject(memory, previous);
+        DeleteObject(bitmap as HGDIOBJ);
+        DeleteDC(memory);
     }
-    if size.cx <= 0 || size.cy <= 0 {
-        return None;
-    }
-    let right = row.right - px(scale, ARROW_RIGHT_GAP);
-    let top = row.top + (row.bottom - row.top - size.cy) / 2;
-    Some(RECT {
-        left: right - size.cx,
-        top,
-        right,
-        bottom: top + size.cy,
-    })
 }
 
-/// 按原生版式重绘整个菜单窗口（背景、项、分隔线、勾选、箭头、文字）。
-fn render(session: &Session, layout: &MenuLayout, dc: *mut c_void, width: i32, height: i32) {
+/// 计算某个菜单项在整窗里的行矩形。
+fn row_rect(session: &Session, layout: &MenuLayout, width: i32, id: usize) -> Option<RECT> {
+    let scale = scale(session.dpi);
+    let left = px(scale, ITEM_LEFT);
+    let right = width - px(scale, ITEM_LEFT);
+    let mut top = px(scale, ITEM_TOP);
+    for item in &layout.items {
+        let entry = session.entries.get(item.saturating_sub(1))?;
+        if *item == id {
+            return Some(RECT {
+                left,
+                top,
+                right,
+                bottom: top + entry.height,
+            });
+        }
+        top += entry.height;
+    }
+    None
+}
+
+/// 绘制一行的背景与内容；row 使用目标 DC 的坐标。
+fn draw_row(session: &Session, dc: *mut c_void, row: &RECT, entry: &Entry, selected: bool) {
     let theme = session.theme;
     let scale = scale(session.dpi);
-    let full = RECT {
-        left: 0,
-        top: 0,
-        right: width,
-        bottom: height,
-    };
-    // SAFETY: dc 是菜单窗口 DC，主题句柄有效。
+    // SAFETY: dc 与主题句柄来自本次绘制。
     unsafe {
-        let _ = DrawThemeBackground(theme, dc, MENU_POPUPBACKGROUND, 0, &full, std::ptr::null());
+        let _ = DrawThemeBackground(theme, dc, MENU_POPUPBACKGROUND, 0, row, std::ptr::null());
+    }
+    if entry.separator {
+        // 主题分隔线固定画在矩形顶部 +2px，并在矩形横向范围内铺满；
+        // 原生菜单的线位于 9px 行的第 5 行、左右各留 8px，这里用矩形偏移复现。
+        let line = RECT {
+            left: row.left + px(scale, SEPARATOR_MARGIN),
+            top: row.top + px(scale, 2.0),
+            right: row.right - px(scale, SEPARATOR_MARGIN),
+            bottom: row.top + px(scale, 7.0),
+        };
+        // SAFETY: 同上。
+        unsafe {
+            let _ = DrawThemeBackground(theme, dc, MENU_POPUPSEPARATOR, 1, &line, std::ptr::null());
+        }
+        return;
     }
     // 文字使用系统菜单字体；DrawThemeText 在没有主题字体时沿用 DC 当前字体。
     let previous_font = if session.font.is_null() {
@@ -560,87 +615,50 @@ fn render(session: &Session, layout: &MenuLayout, dc: *mut c_void, width: i32, h
         // SAFETY: dc 属于本次绘制，字体由会话持有。
         unsafe { SelectObject(dc, session.font as HGDIOBJ) }
     };
-    let left = px(scale, ITEM_LEFT);
-    let right = width - px(scale, ITEM_LEFT);
-    let mut top = px(scale, ITEM_TOP);
-    for id in &layout.items {
-        let Some(entry) = session.entries.get(id.saturating_sub(1)) else {
-            continue;
-        };
-        let row = RECT {
-            left,
-            top,
-            right,
-            bottom: top + entry.height,
-        };
-        // 项内内容按原生行高排版，多出来的 6px 留在行底部，保持文字基线不动。
-        let content = RECT {
-            left,
-            top,
-            right,
-            bottom: top + session.item_height,
-        };
-        if entry.separator {
-            // 主题分隔线固定画在矩形顶部 +2px，并在矩形横向范围内铺满；
-            // 原生菜单的线位于 9px 行的第 5 行、左右各留 8px，这里用矩形偏移复现。
-            let line = RECT {
-                left: row.left + px(scale, SEPARATOR_MARGIN),
-                top: row.top + px(scale, 2.0),
-                right: row.right - px(scale, SEPARATOR_MARGIN),
-                bottom: row.top + px(scale, 7.0),
-            };
+    let disabled = entry.disabled;
+    let item_state = if disabled { MPI_DISABLED } else { MPI_NORMAL };
+    if selected && !disabled {
+        // GDI 与 GDI+ 混用时要先冲刷 GDI 批次，悬停泡泡才不会晚一帧出现。
+        // SAFETY: 只刷新当前线程的 GDI 批次。
+        unsafe {
+            GdiFlush();
+        }
+        fill_hover(dc, row, scale);
+        // SAFETY: 同上，让泡泡先落到位再画文字。
+        unsafe {
+            GdiFlush();
+        }
+    }
+    // 文字与勾选都在整行内垂直居中；比原生多出的 6px 平均分到上下。
+    let mut text_rect = *row;
+    text_rect.left += px(scale, TEXT_LEFT_OFFSET);
+    let flags = DT_SINGLELINE | DT_LEFT | DT_VCENTER;
+    // SAFETY: 主题句柄、DC、文本与矩形都来自本会话。
+    unsafe {
+        let _ = DrawThemeText(
+            theme,
+            dc,
+            MENU_POPUPITEM,
+            item_state,
+            entry.text.as_ptr(),
+            entry.text.len() as i32,
+            flags,
+            0,
+            &text_rect,
+        );
+    }
+    if entry.checked {
+        if let Some(rect) = check_rect(theme, dc, row, scale, disabled) {
             // SAFETY: 同上。
             unsafe {
-                let _ = DrawThemeBackground(theme, dc, MENU_POPUPSEPARATOR, 1, &line, std::ptr::null());
-            }
-        } else {
-            let disabled = entry.disabled;
-            let selected = layout.hot == Some(*id);
-            let item_state = if disabled { MPI_DISABLED } else { MPI_NORMAL };
-            if selected && !disabled {
-                fill_hover(dc, &row, scale);
-            }
-            let mut text_rect = content;
-            text_rect.left += px(scale, TEXT_LEFT_OFFSET);
-            let flags = DT_SINGLELINE | DT_LEFT | DT_VCENTER;
-            // SAFETY: 主题句柄、DC、文本与矩形都来自本会话。
-            unsafe {
-                let _ = DrawThemeText(
-                    theme,
-                    dc,
-                    MENU_POPUPITEM,
-                    item_state,
-                    entry.text.as_ptr(),
-                    entry.text.len() as i32,
-                    flags,
-                    0,
-                    &text_rect,
-                );
-            }
-            if entry.checked {
-                if let Some(rect) = check_rect(theme, dc, &content, scale, disabled) {
-                    // SAFETY: 同上。
-                    unsafe {
-                        let state = if disabled {
-                            MC_CHECKMARKDISABLED
-                        } else {
-                            MC_CHECKMARKNORMAL
-                        };
-                        let _ = DrawThemeBackground(theme, dc, MENU_POPUPCHECK, state, &rect, std::ptr::null());
-                    }
-                }
-            }
-            if entry.submenu {
-                if let Some(rect) = arrow_rect(theme, dc, &content, scale, disabled) {
-                    // SAFETY: 同上。
-                    unsafe {
-                        let state = if disabled { MSM_DISABLED } else { MSM_NORMAL };
-                        let _ = DrawThemeBackground(theme, dc, MENU_POPUPSUBMENU, state, &rect, std::ptr::null());
-                    }
-                }
+                let state = if disabled {
+                    MC_CHECKMARKDISABLED
+                } else {
+                    MC_CHECKMARKNORMAL
+                };
+                let _ = DrawThemeBackground(theme, dc, MENU_POPUPCHECK, state, &rect, std::ptr::null());
             }
         }
-        top += entry.height;
     }
     if !previous_font.is_null() {
         // SAFETY: 恢复 DC 原有字体。
@@ -650,8 +668,183 @@ fn render(session: &Session, layout: &MenuLayout, dc: *mut c_void, width: i32, h
     }
 }
 
+/// 绘制与系统一致的经典子菜单三角箭头。
+///
+/// 按真机实测的几何与颜色复刻（100%：宽 4、高 7、右边缘距行右边缘 9px、
+/// 垂直居中于原生 22px 内容区），用于在原过程绘制完成后覆盖系统的高亮色箭头。
+fn draw_submenu_arrow(dc: *mut c_void, row: &RECT, scale: f32) {
+    let height = px(scale, ARROW_HEIGHT).max(1);
+    let max_width = px(scale, ARROW_MAX_WIDTH).max(1);
+    let left = row.right - px(scale, ARROW_RIGHT_GAP) - max_width;
+    let center = row.top + px(scale, NATIVE_ITEM_HEIGHT / 2.0);
+    let top = center - height / 2;
+    // SAFETY: 画刷只在本函数内使用；dc 来自本次菜单绘制。
+    unsafe {
+        let brush = CreateSolidBrush(GetSysColor(COLOR_MENUTEXT) as u32);
+        if brush.is_null() {
+            return;
+        }
+        let middle = (height + 1) / 2;
+        for index in 0..height {
+            let step = (index + 1).min(height - index) as f32;
+            let width = (max_width as f32 * step / middle as f32).round() as i32;
+            let band = RECT {
+                left,
+                top: top + index,
+                right: left + width.max(1),
+                bottom: top + index + 1,
+            };
+            FillRect(dc, &band, brush);
+        }
+        DeleteObject(brush as HGDIOBJ);
+    }
+}
+
+/// 菜单窗口的子类过程：转发系统消息，并处理私有箭头补画消息。
+///
+/// 系统在选中项上会把箭头画成高亮文字色（浅色悬停底色上几乎不可见），
+/// 造成悬停时箭头忽然变浅、移开后又恢复的闪烁；由 `draw` 在每次绘制后投递
+/// `WM_MENU_REPAINT_ARROW`，待本轮系统绘制结束再统一重画成菜单文字色。
+unsafe extern "system" fn menu_window_proc(
+    window: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_MENU_REPAINT_ARROW {
+        paint_arrows(window);
+        return 0;
+    }
+
+    let original = SESSION.with(|slot| {
+        let slot = slot.borrow();
+        slot.as_ref()
+            .and_then(|session| {
+                session
+                    .menus
+                    .iter()
+                    .find(|layout| layout.window == Some(window as isize))
+            })
+            .map_or(0, |layout| layout.original)
+    });
+    if original == 0 {
+        // SAFETY: 没有原过程时按默认窗口过程处理（正常不会发生）。
+        unsafe { DefWindowProcW(window, msg, wparam, lparam) }
+    } else {
+        // SAFETY: original 就是该窗口原本的窗口过程地址，类型与 WNDPROC 一致。
+        let previous: WNDPROC = unsafe { std::mem::transmute(original) };
+        // SAFETY: original 是本窗口原有过程，参数由系统按原样传入。
+        unsafe { CallWindowProcW(previous, window, msg, wparam, lparam) }
+    }
+}
+
+/// 在原过程绘制完成后，用菜单文字色重画当前菜单里所有子菜单项的箭头。
+fn paint_arrows(window: HWND) {
+    let prepared = SESSION.with(|slot| {
+        let slot = slot.borrow();
+        let session = slot.as_ref()?;
+        let layout = session
+            .menus
+            .iter()
+            .find(|layout| layout.window == Some(window as isize))?;
+        let mut window_rect = RECT::default();
+        // SAFETY: window 是当前菜单窗口。
+        if unsafe { GetWindowRect(window, &mut window_rect) } == 0 {
+            return None;
+        }
+        let width = window_rect.right - window_rect.left;
+        let scale = scale(session.dpi);
+        let mut rows = Vec::new();
+        let mut top = px(scale, ITEM_TOP);
+        for id in &layout.items {
+            let entry = session.entries.get(id.saturating_sub(1))?;
+            if entry.submenu {
+                rows.push(RECT {
+                    left: px(scale, ITEM_LEFT),
+                    top,
+                    right: width - px(scale, ITEM_LEFT),
+                    bottom: top + entry.height,
+                });
+            }
+            top += entry.height;
+        }
+        Some((scale, rows))
+    });
+    let Some((scale, rows)) = prepared else {
+        return;
+    };
+    // SAFETY: window 是菜单窗口；DC 只在本函数内获取与释放。
+    unsafe {
+        let dc = GetDCEx(window, std::ptr::null_mut(), DCX_WINDOW | DCX_CACHE);
+        if dc.is_null() {
+            return;
+        }
+        for row in &rows {
+            draw_submenu_arrow(dc, row, scale);
+        }
+        ReleaseDC(window, dc);
+    }
+}
+
+/// 整窗重绘菜单内容（背景、项、分隔线、勾选、文字）。
+fn render(session: &Session, layout: &MenuLayout, dc: *mut c_void, width: i32, height: i32) {
+    let full = RECT {
+        left: 0,
+        top: 0,
+        right: width,
+        bottom: height,
+    };
+    buffered(dc, &full, |target, area| {
+        // 主题背景铺满整窗，盖住经典外壳的底色与边距。
+        // SAFETY: target 是本次绘制专用的内存 DC，主题句柄有效。
+        unsafe {
+            let _ = DrawThemeBackground(
+                session.theme,
+                target,
+                MENU_POPUPBACKGROUND,
+                0,
+                area,
+                std::ptr::null(),
+            );
+        }
+        let scale = scale(session.dpi);
+        let left = px(scale, ITEM_LEFT);
+        let right = width - px(scale, ITEM_LEFT);
+        let mut top = px(scale, ITEM_TOP);
+        for id in &layout.items {
+            let Some(entry) = session.entries.get(id.saturating_sub(1)) else {
+                continue;
+            };
+            let row = RECT {
+                left,
+                top,
+                right,
+                bottom: top + entry.height,
+            };
+            draw_row(session, target, &row, entry, layout.hot == Some(*id));
+            top += entry.height;
+        }
+    });
+}
+
+/// 只重绘一个菜单项所在行，避免悬停时整窗重绘导致高亮与箭头跳动。
+fn render_item(session: &Session, layout: &MenuLayout, dc: *mut c_void, width: i32, id: usize) {
+    let Some(entry) = session.entries.get(id.saturating_sub(1)) else {
+        return;
+    };
+    if entry.separator {
+        return;
+    }
+    let Some(row) = row_rect(session, layout, width, id) else {
+        return;
+    };
+    buffered(dc, &row, |target, area| {
+        draw_row(session, target, area, entry, layout.hot == Some(id));
+    });
+}
+
 fn draw(item: &DRAWITEMSTRUCT) {
-    let menu = SESSION.with(|slot| {
+    let prepared = SESSION.with(|slot| {
         let mut slot = slot.borrow_mut();
         let session = slot.as_mut()?;
         let entry = session.entries.get(item.itemData.checked_sub(1)?)?;
@@ -662,9 +855,10 @@ fn draw(item: &DRAWITEMSTRUCT) {
         } else if item.itemAction & ODA_SELECT != 0 && layout.hot == Some(item.itemData) {
             layout.hot = None;
         }
-        Some(menu)
+        // 该菜单窗口第一次绘制时整窗重绘一次，之后只重绘当前行。
+        Some((menu, layout.window.is_none()))
     });
-    let Some(menu) = menu else {
+    let Some((menu, first)) = prepared else {
         return;
     };
     // SAFETY: hDC 属于菜单窗口的客户区 DC，可反查其窗口。
@@ -682,6 +876,14 @@ fn draw(item: &DRAWITEMSTRUCT) {
         let layout = menu_layout(session, menu);
         if layout.window.is_none() {
             layout.window = Some(window_isize);
+            // SAFETY: 菜单窗口属于本线程；保存原过程后再换上子类过程，只做绘制补正。
+            unsafe {
+                layout.original = SetWindowLongPtrW(
+                    window,
+                    GWLP_WNDPROC,
+                    menu_window_proc as *const () as isize,
+                );
+            }
         }
         if layout.window == Some(window_isize) && !layout.rounded {
             layout.rounded = true;
@@ -726,13 +928,22 @@ fn draw(item: &DRAWITEMSTRUCT) {
         let session = slot.borrow();
         if let Some(session) = session.as_ref() {
             if let Some(layout) = session.menus.iter().find(|layout| layout.menu == menu) {
-                render(session, layout, dc, width, height);
+                if first {
+                    render(session, layout, dc, width, height);
+                } else {
+                    render_item(session, layout, dc, width, item.itemData);
+                }
             }
         }
     });
     // SAFETY: dc 由 GetDCEx 获取。
     unsafe {
         ReleaseDC(window, dc);
+    }
+    // SAFETY: window 是当前菜单窗口；私有消息只会由本窗口的菜单循环派发。
+    // 系统在 WM_DRAWITEM 返回后可能用高亮色补画箭头，这里把补画排到本轮绘制之后。
+    unsafe {
+        PostMessageW(window, WM_MENU_REPAINT_ARROW, 0, 0);
     }
 }
 
