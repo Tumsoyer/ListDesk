@@ -261,6 +261,22 @@ impl DesktopApp {
         self.relayout();
     }
 
+    /// 壁纸按窗口的物理绘制尺寸解码，CPUI 就不会再为它常驻一份缩小的副本。
+    /// 窗口尺寸未知（首帧 ui 还没运行）时先不加载，等尺寸确定后再取。
+    fn load_wallpaper(&mut self) {
+        if self.window_size.0 <= 0.0 || self.window_size.1 <= 0.0 {
+            return;
+        }
+        let scale = cover::dpi_scale();
+        // 向下取整：CPUI 按四舍五入计算绘制尺寸，这里宁可少一像素，
+        // 保证绘制尺寸不小于位图尺寸，不会触发副本。
+        let target = (
+            (self.window_size.0 * scale).floor().max(1.0) as u32,
+            (self.window_size.1 * scale).floor().max(1.0) as u32,
+        );
+        self.wallpaper = wallpaper::load(Some(target));
+    }
+
     fn clear_selection(&mut self) {
         self.selected = None;
         self.selection.clear();
@@ -1135,6 +1151,10 @@ impl App for DesktopApp {
         if size != self.window_size {
             self.window_size = size;
             self.relayout();
+            // 首帧 ui 运行后才知道窗口尺寸；此前壁纸按全尺寸解码会多占一份副本。
+            if self.started {
+                self.load_wallpaper();
+            }
         }
         // ui() 每帧可能多遍，只有第一遍会给出输入；这里只做事件转交。
         let input = ui.input();
@@ -1502,9 +1522,9 @@ impl App for DesktopApp {
                         folderwatch::start(&dir, waker.clone(), Arc::clone(&self.stop))
                     })
                     .collect();
-                self.wallpaper = wallpaper::load();
                 self.wallpaper_watch = wallpaper::watch(waker.clone(), Arc::clone(&self.stop));
             }
+            self.load_wallpaper();
         } else if self.started {
             // 菜单延后到下一帧，右键时新选中项的底色已经显示出来。
             self.show_pending_menu();
@@ -1522,7 +1542,7 @@ impl App for DesktopApp {
                 .as_ref()
                 .is_some_and(wallpaper::Watch::take_changed)
             {
-                self.wallpaper = wallpaper::load();
+                self.load_wallpaper();
             }
             if self.quit.load(std::sync::atomic::Ordering::Acquire) {
                 app.quit();
