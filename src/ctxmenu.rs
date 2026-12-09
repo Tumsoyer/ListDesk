@@ -31,6 +31,8 @@ pub enum Action {
     Cut,
     Delete,
     Refresh,
+    /// 桌面空白菜单的「刷新」：刷新视图并让当前剪贴板内容不再可粘贴。
+    RefreshAndInvalidatePaste,
     Paste,
     Quit,
     NewFolder,
@@ -85,6 +87,7 @@ pub fn show(
     descending: bool,
     can_undo: bool,
     can_redo: bool,
+    can_paste: bool,
     multi: bool,
     position: Option<(f32, f32)>,
 ) -> Action {
@@ -97,6 +100,7 @@ pub fn show(
             descending,
             can_undo,
             can_redo,
+            can_paste,
             position,
         )
     } else {
@@ -185,6 +189,7 @@ fn show_background_menu(
     descending: bool,
     can_undo: bool,
     can_redo: bool,
+    can_paste: bool,
     position: Option<(f32, f32)>,
 ) -> Action {
     // SAFETY: menu 由本函数创建并在返回前销毁。
@@ -192,8 +197,7 @@ fn show_background_menu(
     let Some(menu) = menu else {
         return Action::None;
     };
-    // 只有可写且有文件剪贴板时才显示「粘贴」，与快捷键 Ctrl+V 的可用条件一致。
-    let can_paste = writable && clipboard::files().is_some();
+    // 「粘贴」是否可用由调用方按剪贴板与刷新标记决定，与快捷键 Ctrl+V 的条件一致。
     // 菜单仍是原生弹出菜单，项改为自绘只为把每行调高 6px。
     let raw = menu.0 as isize;
     menu_owner::begin(owner.0 as isize);
@@ -248,7 +252,7 @@ fn show_background_menu(
             );
             Action::None
         }
-        CMD_REFRESH => Action::Refresh,
+        CMD_REFRESH => Action::RefreshAndInvalidatePaste,
         CMD_PASTE => Action::Paste,
         CMD_QUIT => Action::Quit,
         CMD_SIZE_SMALL => Action::SetIconSize(IconSize::Small),

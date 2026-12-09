@@ -45,6 +45,17 @@ fn action_log(message: &str) {
     }
 }
 
+/// 剪贴板序号：每次复制/剪切都会递增，用来判断「刷新」后剪贴板是否已更新。
+fn clipboard_sequence() -> u32 {
+    // SAFETY: 只读取当前窗口站的剪贴板序号，不修改任何状态。
+    unsafe { windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber() }
+}
+
+/// 序号与「刷新」时一致则粘贴失效；重新复制/剪切后序号变化，粘贴自动恢复。
+fn paste_blocked(invalid: Option<u32>, current: u32) -> bool {
+    invalid == Some(current)
+}
+
 /// 字符下标转字节下标；越界时取字符串末尾。
 fn byte_at(text: &str, index: usize) -> usize {
     text.char_indices()
@@ -127,6 +138,8 @@ pub struct DesktopApp {
     last_delete: Vec<PathBuf>,
     redo_delete: Vec<PathBuf>,
     pending_refresh: bool,
+    /// 右键「刷新」时记下的剪贴板序号；序号未变化则不再提供粘贴。
+    paste_invalid: Option<u32>,
     pending_shift_delete: bool,
     pending_properties: bool,
     pending_copy_path: Option<bool>,
@@ -182,6 +195,7 @@ impl DesktopApp {
             last_delete: Vec::new(),
             redo_delete: Vec::new(),
             pending_refresh: false,
+            paste_invalid: None,
             pending_shift_delete: false,
             pending_properties: false,
             pending_copy_path: None,
@@ -535,6 +549,10 @@ impl DesktopApp {
             action_log("paste_skip readonly");
             return;
         }
+        if self.paste_invalidated() {
+            action_log("paste_skip invalidated");
+            return;
+        }
         let Some(files) = clipboard::files() else {
             action_log("paste_skip empty_clipboard");
             return;
@@ -554,6 +572,18 @@ impl DesktopApp {
             }
             Err(error) => action_log(&format!("paste_fail error={error}")),
         }
+    }
+
+    /// 当前剪贴板是否仍处于「刷新」时刻的内容；是则粘贴不再可用。
+    fn paste_invalidated(&self) -> bool {
+        paste_blocked(self.paste_invalid, clipboard_sequence())
+    }
+
+    /// 桌面右键「刷新」：刷新视图并让当前剪贴板不再可粘贴。
+    fn invalidate_paste_and_refresh(&mut self) {
+        self.paste_invalid = Some(clipboard_sequence());
+        action_log("paste_invalidated");
+        self.refresh();
     }
 
     fn rows_per_column(&self) -> usize {
@@ -734,6 +764,9 @@ impl DesktopApp {
         };
         let position = self.pending_menu_pos.take();
         let hwnd = cover::find_cover_window().unwrap_or(std::ptr::null_mut());
+        // 只有可写、有文件剪贴板，且没有因「刷新」失效时才提供「粘贴」。
+        let can_paste =
+            self.settings.write && !self.paste_invalidated() && clipboard::files().is_some();
         let action = ctxmenu::show(
             &path,
             background,
@@ -744,6 +777,7 @@ impl DesktopApp {
             self.settings.descending,
             !self.last_delete.is_empty(),
             !self.redo_delete.is_empty(),
+            can_paste,
             self.selection.len() > 1,
             position,
         );
@@ -754,6 +788,7 @@ impl DesktopApp {
             Action::Copy => self.copy_selected(false),
             Action::Cut => self.copy_selected(true),
             Action::Refresh => self.refresh(),
+            Action::RefreshAndInvalidatePaste => self.invalidate_paste_and_refresh(),
             Action::Paste => self.paste(),
             Action::Quit => self.quit.store(true, std::sync::atomic::Ordering::Release),
             Action::NewFolder => {
@@ -1570,6 +1605,14 @@ mod tests {
             }
         }
         count
+    }
+
+    #[test]
+    fn paste_invalidation_only_blocks_the_same_clipboard_sequence() {
+        // 序号与「刷新」时相同才失效；重新复制/剪切后序号变化即恢复。
+        assert!(paste_blocked(Some(7), 7));
+        assert!(!paste_blocked(Some(7), 8));
+        assert!(!paste_blocked(None, 7));
     }
 
     #[test]
