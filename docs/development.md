@@ -139,10 +139,17 @@ CPUI 0.1.4 没有公开窗口句柄、显示器 API、系统托盘、全局热�
 
 ## 托盘与单实例
 
-- 托盘在后台线程创建 `HWND_MESSAGE` 窗口与 `Shell_NotifyIcon` 条目，固定 GUID 身份，
-  重启或换目录后仍是同一条目。回调消息是 `WM_APP + 1`，菜单走同一套 `menu_owner`。
+- 托盘在后台线程创建一个不显示的顶层窗口（`WS_POPUP` + `WS_EX_TOOLWINDOW`）作为消息宿主：
+  `TaskbarCreated` 是广播消息，只有顶层窗口收得到。图标身份 GUID 由 exe 完整路径派生：
+  同一路径重启沿用同一条目与用户设置，换目录则得到一条新的有效身份。Windows 把 GUID 与
+  首次注册时的二进制路径绑定，固定 GUID 在 exe 改名或搬移后会加不上图标，设置页还会留下
+  一条条失效条目。添加后必须 `NIM_SETVERSION` 到 v4；回调消息是 `WM_APP + 1`，左键是
+  `NIN_SELECT` / `NIN_KEYSELECT`、右键是 `WM_CONTEXTMENU`，菜单走同一套 `menu_owner`。
+- 图标添加失败（登录早期 Explorer 还没建好托盘）时保留消息循环，按 2 秒间隔重试；同时
+  监听 `TaskbarCreated`，Explorer 重启后重新添加。图标未就绪期间的气泡先缓存，添加成功
+  后补发。
 - 气泡是自绘置顶窗口：`HTTRANSPARENT` 鼠标穿透、箭头光标、定时销毁。
-- 二次启动通知：第二个副本按消息窗口类名找到运行实例的隐藏窗口，投递注册消息，
+- 二次启动通知：第二个副本按类名找到运行实例的隐藏托盘窗口，投递注册消息，
   实例收到后弹「已在运行」气泡。
 - 开机启动：托盘菜单项每次弹出时从注册表读取勾选状态。勾选写入
   `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 的 `ListDesk` 值（带引号的 exe 绝对路径），

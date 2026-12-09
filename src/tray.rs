@@ -7,7 +7,7 @@
 use std::ptr;
 use std::sync::{Arc, Mutex};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::thread;
 
 use cpui::Waker;
@@ -22,13 +22,13 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
 use windows_sys::Win32::UI::Shell::{
-    NIF_GUID, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
-    Shell_NotifyIconW,
+    NIF_GUID, NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_SETVERSION,
+    NIN_SELECT, NOTIFYICONDATAW, NOTIFYICON_VERSION_4, Shell_NotifyIconW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, FindWindowExW, GetClientRect, GetCursorPos, GetMessageW, HTTRANSPARENT,
-    HWND_MESSAGE, IDC_ARROW, IDI_APPLICATION, LoadCursorW, LoadIconW, MSG, PostMessageW,
+    DispatchMessageW, FindWindowW, GetClientRect, GetCursorPos, GetMessageW, HICON, HTTRANSPARENT,
+    IDC_ARROW, IDI_APPLICATION, KillTimer, LoadCursorW, LoadIconW, MSG, PostMessageW,
     PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SPI_GETWORKAREA, SW_SHOWNOACTIVATE,
     SetForegroundWindow, SetTimer, ShowWindow, SystemParametersInfoW, TPM_NONOTIFY, TPM_RETURNCMD,
     TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY,
@@ -61,9 +61,12 @@ const CMD_AUTOSTART: usize = 5;
 const TRAY_ID: u32 = 1;
 /// 嵌入 exe 的图标资源 ID，与 `assets/icon/listdesk.rc` 保持一致。
 const ICON_ID: u16 = 1;
-/// 托盘图标的固定身份。Windows 10 的系统托盘设置按图标身份记录开关，
-/// 不提供 GUID 时每次启动都会被当成新图标，设置页因此出现多条同名条目且默认隐藏。
-const TRAY_GUID: GUID = GUID::from_u128(0x3f2c1a54_9b7e_4c61_9d2a_5e8f7b0c4d31);
+/// 添加失败后的重试间隔与上限；登录早期 Explorer 可能还没准备好托盘。
+const TRAY_RETRY_TIMER: usize = 1;
+const TRAY_RETRY_MS: u32 = 2000;
+const TRAY_RETRY_MAX: u32 = 15;
+/// 键盘选中托盘图标时的通知，与 `NIN_SELECT` 相邻；windows-sys 0.61 未导出。
+const NIN_KEYSELECT: u32 = NIN_SELECT + 1;
 
 static WAKER: OnceLock<Waker> = OnceLock::new();
 static QUIT: OnceLock<Arc<AtomicBool>> = OnceLock::new();
@@ -71,12 +74,18 @@ static REPAIR: OnceLock<Arc<AtomicBool>> = OnceLock::new();
 static WRITE: OnceLock<Arc<AtomicBool>> = OnceLock::new();
 static HIDDEN: OnceLock<Arc<AtomicBool>> = OnceLock::new();
 static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
+/// 托盘线程持有的图标句柄，重试与 Explorer 重启后重新添加时使用。
+static TRAY_ICON: AtomicIsize = AtomicIsize::new(0);
+/// 当前这一轮重试已经尝试过的次数。
+static TRAY_RETRY: AtomicU32 = AtomicU32::new(0);
 /// 托盘图标是否已经添加到任务栏；气泡通知依赖它。
 static ICON_READY: AtomicBool = AtomicBool::new(false);
 /// 图标就绪前收到的气泡通知，添加成功后补发。
 static PENDING_NOTIFY: Mutex<Option<(String, String)>> = Mutex::new(None);
 /// 第二个副本通知运行实例用的跨进程消息号。
 static RUNNING_MESSAGE: OnceLock<u32> = OnceLock::new();
+/// Explorer 重启后广播的消息号；收到后必须重新添加图标。
+static TASKBAR_CREATED: OnceLock<u32> = OnceLock::new();
 
 /// 启动托盘线程。只允许启动一次；重复调用直接返回。
 pub fn start(
@@ -118,8 +127,100 @@ fn tray_identity(hwnd: HWND) -> NOTIFYICONDATAW {
         hWnd: hwnd,
         uID: TRAY_ID,
         uFlags: NIF_GUID,
-        guidItem: TRAY_GUID,
+        guidItem: tray_guid(),
         ..NOTIFYICONDATAW::default()
+    }
+}
+
+/// 托盘图标的身份 GUID 由 exe 完整路径派生。
+///
+/// Windows 把 GUID 与首次注册时的二进制路径绑定：改名、换目录或便携运行时，原 GUID
+/// 再次 `NIM_ADD` 会失败或图标不可见。按路径派生后，同一路径每次启动身份稳定，
+/// 用户在系统设置里的显示开关得以保留；换路径则得到一条新的有效身份，而不是
+/// 一个永远加不上的旧身份。
+fn tray_guid() -> GUID {
+    GUID::from_u128(tray_guid_bits(
+        &std::env::current_exe().unwrap_or_default(),
+    ))
+}
+
+fn tray_guid_bits(path: &std::path::Path) -> u128 {
+    // FNV-1a 128 位折叠小写路径的 UTF-16，再标成 RFC 4122 的 v5 变体。
+    let mut hash: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+    for unit in path.to_string_lossy().to_lowercase().encode_utf16() {
+        for byte in unit.to_le_bytes() {
+            hash ^= byte as u128;
+            hash = hash.wrapping_mul(0x0000_0000_0100_0000_0000_0000_0000_013b);
+        }
+    }
+    hash = (hash & !(0xfu128 << 76)) | (5u128 << 76);
+    (hash & !(0b11u128 << 62)) | (0b10u128 << 62)
+}
+
+/// 添加图标并切换到 v4 回调。失败时先清一次残留身份再重加。
+fn add_icon(data: &NOTIFYICONDATAW) -> bool {
+    // SAFETY: data 已填好，句柄与图标都由调用方保证有效。
+    let mut added = unsafe { Shell_NotifyIconW(NIM_ADD, data) } != 0;
+    if !added {
+        // 上一次进程被强杀时 Explorer 可能还挂着同一身份，先删掉再重加。
+        // SAFETY: 同一份身份数据，删除只读取它。
+        unsafe {
+            Shell_NotifyIconW(NIM_DELETE, data);
+        }
+        // SAFETY: 同上。
+        added = unsafe { Shell_NotifyIconW(NIM_ADD, data) } != 0;
+    }
+    if !added {
+        return false;
+    }
+    // SAFETY: 图标刚添加成功；v4 只在身份数据上改 uVersion。
+    unsafe {
+        Shell_NotifyIconW(NIM_SETVERSION, data);
+    }
+    true
+}
+
+/// 按当前图标句柄尝试添加托盘图标；成功后就绪、停掉重试并补发缓存的气泡。
+fn try_add_icon(hwnd: HWND) -> bool {
+    let icon = TRAY_ICON.load(Ordering::Acquire) as HICON;
+    if icon.is_null() {
+        return false;
+    }
+    let data = tray_data(hwnd, icon);
+    if !add_icon(&data) {
+        return false;
+    }
+    ICON_READY.store(true, Ordering::Release);
+    TRAY_RETRY.store(0, Ordering::Release);
+    // SAFETY: hwnd 是托盘消息窗口，定时器由本线程设置。
+    unsafe {
+        KillTimer(hwnd, TRAY_RETRY_TIMER);
+    }
+    flush_notify();
+    true
+}
+
+/// 托盘图标的完整数据：身份 + 图标 + 回调 + 提示文字，v4 版本号一并带上。
+fn tray_data(hwnd: HWND, icon: HICON) -> NOTIFYICONDATAW {
+    let mut data = tray_identity(hwnd);
+    data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_GUID | NIF_SHOWTIP;
+    data.uCallbackMessage = TRAY_CALLBACK;
+    data.hIcon = icon;
+    // uVersion 与已弃用的 uTimeout 是同一个联合体字段，这里只写版本号。
+    data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+    let tip = wide("列桌 ListDesk");
+    for (slot, unit) in data.szTip.iter_mut().zip(tip.iter()) {
+        *slot = *unit;
+    }
+    data
+}
+
+/// 图标就绪后补发缓存的一条气泡通知。
+fn flush_notify() {
+    if let Ok(mut pending) = PENDING_NOTIFY.lock() {
+        if let Some((title, text)) = pending.take() {
+            show_toast(&title, &text);
+        }
     }
 }
 
@@ -139,9 +240,8 @@ pub fn notify(title: &str, text: &str) {
 pub fn notify_running_instance() -> bool {
     let class = wide("cpui-desktop-tray");
     for _ in 0..10 {
-        // SAFETY: 类名以 NUL 结尾；托盘窗口是消息窗口，只能从 HWND_MESSAGE 下查找。
-        let hwnd =
-            unsafe { FindWindowExW(HWND_MESSAGE, ptr::null_mut(), class.as_ptr(), ptr::null()) };
+        // SAFETY: 类名以 NUL 结尾；托盘窗口是隐藏的顶层窗口。
+        let hwnd = unsafe { FindWindowW(class.as_ptr(), ptr::null()) };
         if !hwnd.is_null() {
             // SAFETY: hwnd 是运行中实例的托盘窗口，只投递自定义消息。
             unsafe {
@@ -353,6 +453,15 @@ fn running_message() -> u32 {
     })
 }
 
+/// Explorer 重建任务栏时广播的消息号。
+fn taskbar_created() -> u32 {
+    *TASKBAR_CREATED.get_or_init(|| {
+        let name = wide("TaskbarCreated");
+        // SAFETY: 名字以 NUL 结尾；只读取系统分配的消息号。
+        unsafe { RegisterWindowMessageW(name.as_ptr()) }
+    })
+}
+
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
 }
@@ -371,18 +480,19 @@ fn run() {
     // SAFETY: class 的名字以 NUL 结尾，注册只在本次调用期间读取。
     let atom = unsafe { RegisterClassW(&class) };
     log(&format!("register atom={atom}"));
-    // SAFETY: 类名与窗口名都以 NUL 结尾；消息窗口无父窗口、无菜单。
+    // SAFETY: 类名与窗口名都以 NUL 结尾；顶层但不显示的窗口，无父窗口、无菜单。
+    // 必须是顶层窗口：`TaskbarCreated` 是广播消息，消息窗口（HWND_MESSAGE）收不到。
     let hwnd = unsafe {
         CreateWindowExW(
-            0,
+            WS_EX_TOOLWINDOW,
             class_name.as_ptr(),
             title.as_ptr(),
+            WS_POPUP,
             0,
             0,
             0,
             0,
-            0,
-            HWND_MESSAGE,
+            ptr::null_mut(),
             ptr::null_mut(),
             instance,
             ptr::null(),
@@ -401,38 +511,16 @@ fn run() {
     } else {
         icon
     };
-    let tip = wide("列桌 ListDesk");
-    let mut data = tray_identity(hwnd);
-    data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_GUID;
-    data.uCallbackMessage = TRAY_CALLBACK;
-    data.hIcon = icon;
-    for (slot, unit) in data.szTip.iter_mut().zip(tip.iter()) {
-        *slot = *unit;
-    }
-    // SAFETY: data 已填好，HICON 与 hWnd 都有效。
-    let mut added = unsafe { Shell_NotifyIconW(NIM_ADD, &data) } != 0;
-    if !added {
-        // 上一个进程被强杀时，Explorer 可能还挂着同一 GUID 的图标，再添加会因身份重复失败。
-        // 先按同一身份删掉残留项再重加，图标就不会因为一次异常退出而彻底消失。
-        // SAFETY: 同一份身份数据，删除只读取它。
-        unsafe {
-            Shell_NotifyIconW(NIM_DELETE, &data);
-        }
-        // SAFETY: 同上。
-        added = unsafe { Shell_NotifyIconW(NIM_ADD, &data) } != 0;
-    }
+    TRAY_ICON.store(icon as isize, Ordering::Release);
+    let added = try_add_icon(hwnd);
     log(&format!("add icon={added} icon={icon:?}"));
     if !added {
-        // SAFETY: 窗口由本线程创建，尚未进入消息循环。
+        // 登录早期 Explorer 可能还没建好托盘：保留消息循环，按节拍重试，
+        // 同时等 `TaskbarCreated` 广播，不再像以前那样直接销毁窗口。
+        TRAY_RETRY.store(0, Ordering::Release);
+        // SAFETY: hwnd 是本线程的消息窗口。
         unsafe {
-            DestroyWindow(hwnd);
-        }
-        return;
-    }
-    ICON_READY.store(true, Ordering::Release);
-    if let Ok(mut pending) = PENDING_NOTIFY.lock() {
-        if let Some((title, text)) = pending.take() {
-            show_toast(&title, &text);
+            SetTimer(hwnd, TRAY_RETRY_TIMER, TRAY_RETRY_MS, None);
         }
     }
     // SAFETY: MSG 由系统填充；循环只处理本线程消息。
@@ -449,11 +537,12 @@ fn run() {
             DispatchMessageW(&msg);
         }
     }
-    // SAFETY: 图标由本线程添加，移除只读取 data。
+    // SAFETY: 图标由本线程添加，移除只读取身份数据。
     unsafe {
-        Shell_NotifyIconW(NIM_DELETE, &data);
+        Shell_NotifyIconW(NIM_DELETE, &tray_identity(hwnd));
     }
     ICON_READY.store(false, Ordering::Release);
+    TRAY_ICON.store(0, Ordering::Release);
     TRAY_HWND.store(0, Ordering::Release);
 }
 
@@ -469,6 +558,18 @@ unsafe extern "system" fn tray_wndproc(
             return result;
         }
     }
+    // Explorer 重启后托盘被清空，必须重新添加；否则任务栏里再也看不到图标。
+    if umsg == taskbar_created() {
+        ICON_READY.store(false, Ordering::Release);
+        if !try_add_icon(hwnd) {
+            TRAY_RETRY.store(0, Ordering::Release);
+            // SAFETY: hwnd 是本线程的消息窗口，定时器只投递给本线程。
+            unsafe {
+                SetTimer(hwnd, TRAY_RETRY_TIMER, TRAY_RETRY_MS, None);
+            }
+        }
+        return 0;
+    }
     // 另一个副本启动时通过这个跨进程消息请求提示，并顺手修复一次桌面层级。
     if umsg == running_message() {
         if let Some(flag) = REPAIR.get() {
@@ -482,9 +583,25 @@ unsafe extern "system" fn tray_wndproc(
     }
     match umsg {
         TRAY_CALLBACK => {
+            // v4 回调：lParam 低位是事件，左键换成 NIN_SELECT / NIN_KEYSELECT。
             let event = (lparam as u32) & 0xffff;
-            if matches!(event, WM_RBUTTONUP | WM_LBUTTONUP | WM_CONTEXTMENU) {
+            if matches!(
+                event,
+                WM_RBUTTONUP | WM_LBUTTONUP | WM_CONTEXTMENU | NIN_SELECT | NIN_KEYSELECT
+            ) {
                 show_menu(hwnd);
+            }
+            0
+        }
+        WM_TIMER if wparam == TRAY_RETRY_TIMER => {
+            // 重复尝试有上限：真失败时不再空转，Explorer 重启仍会由 TaskbarCreated 触发。
+            let attempts = TRAY_RETRY.load(Ordering::Acquire).wrapping_add(1);
+            TRAY_RETRY.store(attempts, Ordering::Release);
+            if try_add_icon(hwnd) || attempts >= TRAY_RETRY_MAX {
+                // SAFETY: hwnd 是本线程的消息窗口，定时器由本线程设置。
+                unsafe {
+                    KillTimer(hwnd, TRAY_RETRY_TIMER);
+                }
             }
             0
         }
@@ -604,5 +721,24 @@ fn autostart_enabled() -> bool {
 fn wake() {
     if let Some(waker) = WAKER.get() {
         waker.wake();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tray_identity_follows_the_executable_path() {
+        let same = tray_guid_bits(std::path::Path::new(r"C:\Tools\ListDesk\ListDesk.exe"));
+        let case = tray_guid_bits(std::path::Path::new(r"c:\tools\listdesk\listdesk.exe"));
+        let moved = tray_guid_bits(std::path::Path::new(r"D:\ListDesk\ListDesk.exe"));
+        // 同一路径大小写不同仍是同一个条目，用户设置的显示开关不会丢。
+        assert_eq!(same, case);
+        // 换目录必须得到新身份：旧 GUID 与旧路径绑定，再用它加图标会失败。
+        assert_ne!(same, moved);
+        // 标成 RFC 4122 v5 变体，避免与系统生成的 GUID 空间撞车。
+        assert_eq!((same >> 76) & 0xf, 5);
+        assert_eq!((same >> 62) & 0b11, 0b10);
     }
 }
