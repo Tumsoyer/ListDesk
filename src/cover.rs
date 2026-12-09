@@ -59,6 +59,8 @@ static ORIGINAL_WNDPROC: AtomicIsize = AtomicIsize::new(0);
 static NEEDS_REINSERT: AtomicBool = AtomicBool::new(false);
 /// 覆盖窗口已找到并完成首次层级校正；桌面列表从此处于可见位置。
 static READY: AtomicBool = AtomicBool::new(false);
+/// 首次接管确认后置位一次：界面据此重载一次列表，等价于用户手动「刷新」。
+static RELOAD: AtomicBool = AtomicBool::new(false);
 
 type WndProc = unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT;
 
@@ -308,6 +310,11 @@ pub fn is_ready() -> bool {
     READY.load(Ordering::Acquire)
 }
 
+/// 首次接管是否刚刚确认；返回 true 时界面应重载一次列表。
+pub fn take_reload() -> bool {
+    RELOAD.swap(false, Ordering::AcqRel)
+}
+
 struct AboveCtx {
     target: HWND,
     host: HWND,
@@ -456,7 +463,7 @@ unsafe extern "system" fn reorder_proc(
 /// 按真实 z-order 更新接管状态；首次接管成功时唤醒 CPUI 重绘。
 ///
 /// Win10 上首帧可能发生在窗口被移到桌面宿主之上以前，之后没有新的绘制请求，
-/// 桌面图标会空白到用户手动刷新；这里唤醒一帧，并由调用方稍后再补一次。
+/// 桌面图标会空白到用户手动刷新；这里唤醒一帧、置一次重载请求，并由调用方稍后再补一次。
 fn refresh_ready(
     hwnd: HWND,
     waker: &cpui::Waker,
@@ -467,6 +474,9 @@ fn refresh_ready(
     READY.store(now, Ordering::Release);
     if now && !*ready {
         *ready = true;
+        // 接管确认的这一刻，桌面命名空间一定可用：让界面重载一次列表并重绘，
+        // 用户就不必再手动「刷新」一次。
+        RELOAD.store(true, Ordering::Release);
         waker.wake();
         *confirm = Some(std::time::Instant::now());
     } else if !now {

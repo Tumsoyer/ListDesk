@@ -1731,6 +1731,13 @@ impl App for DesktopApp {
             }
             self.load_wallpaper();
         } else if self.started {
+            // 桌面刚确认接管：重载一次列表，等价于用户手动「刷新」，不留下空桌面。
+            if cover::take_reload() {
+                self.refresh();
+                if let Some(waker) = &self.waker {
+                    waker.wake();
+                }
+            }
             // 菜单延后到下一帧，右键时新选中项的底色已经显示出来。
             self.show_pending_menu();
             self.process_drops();
