@@ -152,6 +152,8 @@ fn word_right(name: &str, caret: usize) -> usize {
 pub struct DesktopApp {
     started: bool,
     stop: Arc<AtomicBool>,
+    /// 首次列表加载推迟到第一帧的 `ui()`：那时窗口已建好、OLE 已初始化，尺寸也已知。
+    load_pending: bool,
     window_size: (f32, f32),
     items: Vec<ShellItem>,
     tiles: Vec<layout::Tile>,
@@ -210,6 +212,7 @@ impl DesktopApp {
         Self {
             started: false,
             stop: Arc::new(AtomicBool::new(false)),
+            load_pending: false,
             window_size: (0.0, 0.0),
             items: Vec::new(),
             tiles: Vec::new(),
@@ -1351,6 +1354,10 @@ impl App for DesktopApp {
                 self.load_wallpaper();
             }
         }
+        // 首次加载放在尺寸确定之后：第一帧就按真实窗口排出列表，不会先画一帧空列表。
+        if std::mem::take(&mut self.load_pending) {
+            self.refresh();
+        }
         // ui() 每帧可能多遍，只有第一遍会给出输入；这里只做事件转交。
         let input = ui.input();
         if input.pressed {
@@ -1710,7 +1717,8 @@ impl App for DesktopApp {
                 std::thread::sleep(std::time::Duration::from_millis(150));
                 tray::notify("列桌 ListDesk", "已启动，桌面已切换为列表视图。");
             });
-            self.refresh();
+            // 列表推迟到第一帧的 `ui()` 里加载：那之前窗口还没建好，Shell 与 DPI 都未必可用。
+            self.load_pending = true;
             self.start_hover_watch();
             if let Some(waker) = &self.waker {
                 self.watch = shell_items::desktop_dirs()

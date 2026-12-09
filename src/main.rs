@@ -36,6 +36,12 @@ fn main() -> Result<(), cpui::Error> {
         return Ok(());
     }
     let settings = settings::Settings::default();
+    // 桌面枚举、Shell 图标与拖放都要求主线程已完成 OLE/STA 初始化。CPUI 要到创建窗口时
+    // 才调用 OleInitialize，而首次列表加载更早，先在这里初始化，第一次枚举就是完整结果。
+    // SAFETY: 主线程只初始化一次；winit 创建窗口时重复调用只会返回 S_FALSE。
+    unsafe {
+        windows_sys::Win32::System::Ole::OleInitialize(std::ptr::null_mut());
+    }
     cpui::run_in_background(
         Options::new("ListDesk"),
         desktop_app::DesktopApp::new(settings),

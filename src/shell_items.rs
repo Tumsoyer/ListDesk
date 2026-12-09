@@ -7,6 +7,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr;
 
+use windows::Win32::Foundation::S_OK;
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::UI::Controls::IImageList;
 use windows::Win32::UI::Shell::Common::{ITEMIDLIST, STRRET};
@@ -128,11 +129,14 @@ fn known_folder(id: &windows_sys::core::GUID) -> Option<PathBuf> {
 /// `icon_size` 为列表当前档位的图标边长，重新枚举即可换一套图标。
 /// `show_hidden` 为假时隐藏隐藏项；为真时显示隐藏项，但仍排除桌面配置这类隐藏系统文件。
 pub fn load(icon_size: u32, show_hidden: bool) -> Vec<ShellItem> {
-    // SAFETY: COM 只在本函数内成对初始化；枚举出的 PIDL 逐个释放。
+    // SAFETY: COM 只在本函数内初始化，且只回退本函数自己初始化的那一次。
     let mut items = unsafe {
-        let initialized = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        // 只有 S_OK 表示本次真正初始化了 COM。S_FALSE 说明线程早已初始化（进程启动时
+        // 已初始化 OLE，或 winit 建窗口时初始化过），这时 CoUninitialize 会减掉别人的
+        // 引用计数，之后的 Shell 调用与拖放就会失败。
+        let started = CoInitializeEx(None, COINIT_APARTMENTTHREADED) == S_OK;
         let items = enumerate_desktop(icon_size, show_hidden);
-        if initialized {
+        if started {
             CoUninitialize();
         }
         items

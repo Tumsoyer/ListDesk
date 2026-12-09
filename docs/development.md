@@ -18,11 +18,14 @@ CPUI 0.1.4 没有公开窗口句柄、显示器 API、系统托盘、全局热�
 ## 进程模型
 
 `src/main.rs`：先 `single_instance::acquire()`；第二个副本调用 `tray::notify_running_instance()`
-请求运行实例弹气泡后返回。首个副本用默认设置启动
-`cpui::run_in_background(Options::new("ListDesk"), DesktopApp::new(settings))`。
+请求运行实例弹气泡后返回。首个副本先 `OleInitialize` 再启动
+`cpui::run_in_background(Options::new("ListDesk"), DesktopApp::new(settings))`：桌面枚举、Shell
+图标与拖放都要求主线程已完成 OLE/STA 初始化，而 CPUI 要到创建窗口时才初始化它。
 
 `DesktopApp` 的 `update` 在首帧用 `app.open_window(Window::MAIN, cover::options())`
-打开覆盖窗口（标题 `ListDesk`，同时用于进程内按标题枚举 HWND），随后：
+打开覆盖窗口（标题 `ListDesk`，同时用于进程内按标题枚举 HWND）。列表在**第一帧的 `ui()`**
+里加载（`load_pending`）：此时窗口已建好、OLE 已初始化、窗口尺寸也已知，第一帧就按真实
+窗口尺寸画出完整列表，不会先出一帧空桌面。随后：
 
 1. 起后台线程 `cover::attach_and_watch`：找到 HWND、安装窗口子类与 WinEvent 钩子并周期校正；
 2. 等 `cover::is_ready()` 后弹「已启动」气泡；
