@@ -9,6 +9,7 @@ mod ctxmenu;
 mod desktop_app;
 mod folderwatch;
 mod layout;
+mod menu_owner;
 mod settings;
 mod shell_items;
 mod single_instance;

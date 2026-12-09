@@ -12,12 +12,12 @@ use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Shell::{ShellExecuteW,};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, IDYES, MB_ICONQUESTION, MB_YESNO,
-    MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MessageBoxW, PostMessageW, SW_SHOWNORMAL,
-    SetForegroundWindow, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_NULL,
+    CreatePopupMenu, DestroyMenu, GetCursorPos, IDYES, MB_ICONQUESTION, MB_YESNO,
+    MessageBoxW, PostMessageW, SW_SHOWNORMAL, SetForegroundWindow, TPM_NONOTIFY, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, TrackPopupMenu, WM_NULL,
 };
-
 use crate::clipboard;
+use crate::menu_owner;
 use crate::settings::{IconSize, SortKey};
 use crate::shell_items::{self, NewDoc};
 
@@ -117,30 +117,30 @@ fn show_item_menu(
         return Action::None;
     };
     let recycle_bin = path.to_string_lossy() == "::{645FF040-5081-101B-9F08-00AA002F954E}";
-    // SAFETY: 菜单句柄有效，文案是静态 UTF-16。
-    unsafe {
-        let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN, w!("打开"));
-        let _ = AppendMenuW(menu, MF_STRING, CMD_ITEM_LOCATION, w!("打开文件所在位置"));
-        // 多选时不提供只作用于单项的管理员运行与重命名。
+    // 菜单仍是原生弹出菜单，项改为自绘只为把每行调高 6px；文字、勾选与箭头由系统主题绘制。
+    let raw = menu.0 as isize;
+    menu_owner::begin(owner.0 as isize);
+    menu_owner::add_item(raw, CMD_OPEN, "打开", false, false);
+    menu_owner::add_item(raw, CMD_ITEM_LOCATION, "打开文件所在位置", false, false);
+    // 多选时不提供只作用于单项的管理员运行与重命名。
+    if !multi {
+        menu_owner::add_item(raw, CMD_ITEM_RUNAS, "以管理员身份运行", false, false);
+    }
+    menu_owner::add_item(raw, CMD_ITEM_COPY_PATH, "复制路径", false, false);
+    if writable {
+        menu_owner::add_separator(raw);
+        menu_owner::add_item(raw, CMD_ITEM_CUT, "剪切", false, false);
+        menu_owner::add_item(raw, CMD_ITEM_COPY, "复制", false, false);
+        menu_owner::add_separator(raw);
         if !multi {
-            let _ = AppendMenuW(menu, MF_STRING, CMD_ITEM_RUNAS, w!("以管理员身份运行"));
+            menu_owner::add_item(raw, CMD_ITEM_RENAME, "重命名", false, false);
         }
-        let _ = AppendMenuW(menu, MF_STRING, CMD_ITEM_COPY_PATH, w!("复制路径"));
-        if writable {
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            let _ = AppendMenuW(menu, MF_STRING, CMD_ITEM_CUT, w!("剪切"));
-            let _ = AppendMenuW(menu, MF_STRING, CMD_ITEM_COPY, w!("复制"));
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            if !multi {
-                let _ = AppendMenuW(menu, MF_STRING, CMD_ITEM_RENAME, w!("重命名"));
-            }
-            let _ = AppendMenuW(menu, MF_STRING, CMD_ITEM_DELETE, w!("删除"));
-        }
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(menu, MF_STRING, CMD_ITEM_PROPERTIES, w!("属性"));
-        if recycle_bin {
-            let _ = AppendMenuW(menu, MF_STRING, CMD_EMPTY_RECYCLE_BIN, w!("清空回收站"));
-        }
+        menu_owner::add_item(raw, CMD_ITEM_DELETE, "删除", false, false);
+    }
+    menu_owner::add_separator(raw);
+    menu_owner::add_item(raw, CMD_ITEM_PROPERTIES, "属性", false, false);
+    if recycle_bin {
+        menu_owner::add_item(raw, CMD_EMPTY_RECYCLE_BIN, "清空回收站", false, false);
     }
     let command = track_menu(menu, owner, position);
     match command {
@@ -194,34 +194,34 @@ fn show_background_menu(
     };
     // 只有可写且有文件剪贴板时才显示「粘贴」，与快捷键 Ctrl+V 的可用条件一致。
     let can_paste = writable && clipboard::files().is_some();
-    // SAFETY: 菜单句柄有效，文案是静态 UTF-16。
-    unsafe {
-        if can_undo {
-            let _ = AppendMenuW(menu, MF_STRING, CMD_UNDO_DELETE, w!("撤销删除"));
-        }
-        if can_redo {
-            let _ = AppendMenuW(menu, MF_STRING, CMD_REDO_DELETE, w!("重做删除"));
-        }
-        if can_undo || can_redo {
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        }
-        if writable {
-            let _ = AppendMenuW(menu, MF_STRING, CMD_NEW_FOLDER, w!("新建文件夹"));
-            append_new_document_menu(menu);
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        }
-        let _ = AppendMenuW(menu, MF_STRING, CMD_REFRESH, w!("刷新"));
-        if can_paste {
-            let _ = AppendMenuW(menu, MF_STRING, CMD_PASTE, w!("粘贴"));
-        }
-        append_sort_menu(menu, sort, descending);
-        append_size_menu(menu, icon_size);
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(menu, MF_STRING, CMD_DISPLAY_SETTINGS, w!("显示设置"));
-        let _ = AppendMenuW(menu, MF_STRING, CMD_PERSONALIZE, w!("个性化"));
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT, w!("退出"));
+    // 菜单仍是原生弹出菜单，项改为自绘只为把每行调高 6px。
+    let raw = menu.0 as isize;
+    menu_owner::begin(owner.0 as isize);
+    if can_undo {
+        menu_owner::add_item(raw, CMD_UNDO_DELETE, "撤销删除", false, false);
     }
+    if can_redo {
+        menu_owner::add_item(raw, CMD_REDO_DELETE, "重做删除", false, false);
+    }
+    if can_undo || can_redo {
+        menu_owner::add_separator(raw);
+    }
+    if writable {
+        menu_owner::add_item(raw, CMD_NEW_FOLDER, "新建文件夹", false, false);
+        append_new_document_menu(raw);
+        menu_owner::add_separator(raw);
+    }
+    menu_owner::add_item(raw, CMD_REFRESH, "刷新", false, false);
+    if can_paste {
+        menu_owner::add_item(raw, CMD_PASTE, "粘贴", false, false);
+    }
+    append_sort_menu(raw, sort, descending);
+    append_size_menu(raw, icon_size);
+    menu_owner::add_separator(raw);
+    menu_owner::add_item(raw, CMD_DISPLAY_SETTINGS, "显示设置", false, false);
+    menu_owner::add_item(raw, CMD_PERSONALIZE, "个性化", false, false);
+    menu_owner::add_separator(raw);
+    menu_owner::add_item(raw, CMD_QUIT, "退出", false, false);
     match track_menu(menu, owner, position) {
         CMD_UNDO_DELETE => Action::UndoDelete,
         CMD_REDO_DELETE => Action::RedoDelete,
@@ -265,96 +265,59 @@ fn show_background_menu(
 }
 
 /// 追加「新建」子菜单：文本文档与 Word / Excel / PowerPoint 空白文档。
-fn append_new_document_menu(menu: windows::Win32::UI::WindowsAndMessaging::HMENU) {
+fn append_new_document_menu(menu: isize) {
     // SAFETY: 子菜单句柄有效；父菜单销毁时会一并销毁子菜单。
     let Some(sub) = (unsafe { CreatePopupMenu() }).ok() else {
         return;
     };
-    // SAFETY: 子菜单句柄有效，文案是静态 UTF-16。
-    unsafe {
-        let _ = AppendMenuW(sub, MF_STRING, CMD_NEW_TEXT, w!("文本文档"));
-        let _ = AppendMenuW(sub, MF_STRING, CMD_NEW_WORD, w!("Word 文档"));
-        let _ = AppendMenuW(sub, MF_STRING, CMD_NEW_EXCEL, w!("Excel 工作表"));
-        let _ = AppendMenuW(sub, MF_STRING, CMD_NEW_POWERPOINT, w!("PowerPoint 演示文稿"));
-        let _ = AppendMenuW(menu, MF_POPUP | MF_STRING, sub.0 as usize, w!("新建"));
-    }
+    let raw = sub.0 as isize;
+    menu_owner::add_item(raw, CMD_NEW_TEXT, "文本文档", false, false);
+    menu_owner::add_item(raw, CMD_NEW_WORD, "Word 文档", false, false);
+    menu_owner::add_item(raw, CMD_NEW_EXCEL, "Excel 工作表", false, false);
+    menu_owner::add_item(raw, CMD_NEW_POWERPOINT, "PowerPoint 演示文稿", false, false);
+    menu_owner::add_popup(menu, raw, "新建");
 }
 
 /// 追加「图标大小」子菜单，当前档位打勾。
-fn append_size_menu(menu: windows::Win32::UI::WindowsAndMessaging::HMENU, current: IconSize) {
+fn append_size_menu(menu: isize, current: IconSize) {
     // SAFETY: 子菜单句柄有效；父菜单销毁时会一并销毁子菜单。
     let Some(sub) = (unsafe { CreatePopupMenu() }).ok() else {
         return;
     };
+    let raw = sub.0 as isize;
     for (command, size, text) in [
-        (CMD_SIZE_SMALL, IconSize::Small, w!("小（16px）")),
-        (CMD_SIZE_MEDIUM, IconSize::Medium, w!("中（24px）")),
-        (CMD_SIZE_LARGE, IconSize::Large, w!("大（32px）")),
+        (CMD_SIZE_SMALL, IconSize::Small, "小（16px）"),
+        (CMD_SIZE_MEDIUM, IconSize::Medium, "中（24px）"),
+        (CMD_SIZE_LARGE, IconSize::Large, "大（32px）"),
     ] {
-        let flags = if size == current {
-            MF_STRING | MF_CHECKED
-        } else {
-            MF_STRING
-        };
-        // SAFETY: 子菜单句柄有效，文案是静态 UTF-16。
-        unsafe {
-            let _ = AppendMenuW(sub, flags, command, text);
-        }
+        menu_owner::add_item(raw, command, text, size == current, false);
     }
-    // SAFETY: menu 与 sub 都有效；sub 交给父菜单管理生命周期。
-    unsafe {
-        let _ = AppendMenuW(menu, MF_POPUP | MF_STRING, sub.0 as usize, w!("图标大小"));
-    }
+    menu_owner::add_popup(menu, raw, "图标大小");
 }
 
 /// 追加「排序方式」子菜单：依据与升降序，当前项打勾。
-fn append_sort_menu(
-    menu: windows::Win32::UI::WindowsAndMessaging::HMENU,
-    sort: SortKey,
-    descending: bool,
-) {
+fn append_sort_menu(menu: isize, sort: SortKey, descending: bool) {
     // SAFETY: 子菜单句柄有效；父菜单销毁时会一并销毁子菜单。
     let Some(sub) = (unsafe { CreatePopupMenu() }).ok() else {
         return;
     };
+    let raw = sub.0 as isize;
     for (command, key, text) in [
-        (CMD_SORT_NAME, SortKey::Name, w!("名称")),
-        (CMD_SORT_SIZE, SortKey::Size, w!("大小")),
-        (CMD_SORT_KIND, SortKey::Kind, w!("类型")),
-        (CMD_SORT_MODIFIED, SortKey::Modified, w!("修改日期")),
+        (CMD_SORT_NAME, SortKey::Name, "名称"),
+        (CMD_SORT_SIZE, SortKey::Size, "大小"),
+        (CMD_SORT_KIND, SortKey::Kind, "类型"),
+        (CMD_SORT_MODIFIED, SortKey::Modified, "修改日期"),
     ] {
-        let flags = if key == sort {
-            MF_STRING | MF_CHECKED
-        } else {
-            MF_STRING
-        };
-        // SAFETY: 子菜单句柄有效，文案是静态 UTF-16。
-        unsafe {
-            let _ = AppendMenuW(sub, flags, command, text);
-        }
+        menu_owner::add_item(raw, command, text, key == sort, false);
     }
-    // SAFETY: 子菜单句柄有效。
-    unsafe {
-        let _ = AppendMenuW(sub, MF_SEPARATOR, 0, PCWSTR::null());
-    }
+    menu_owner::add_separator(raw);
     for (command, wanted, text) in [
-        (CMD_SORT_ASC, false, w!("升序")),
-        (CMD_SORT_DESC, true, w!("降序")),
+        (CMD_SORT_ASC, false, "升序"),
+        (CMD_SORT_DESC, true, "降序"),
     ] {
-        let flags = if wanted == descending {
-            MF_STRING | MF_CHECKED
-        } else {
-            MF_STRING
-        };
-        // SAFETY: 子菜单句柄有效，文案是静态 UTF-16。
-        unsafe {
-            let _ = AppendMenuW(sub, flags, command, text);
-        }
+        menu_owner::add_item(raw, command, text, wanted == descending, false);
     }
-    // SAFETY: menu 与 sub 都有效；sub 交给父菜单管理生命周期。
-    unsafe {
-        let _ = AppendMenuW(menu, MF_POPUP | MF_STRING, sub.0 as usize, w!("排序方式"));
-    }
+    menu_owner::add_popup(menu, raw, "排序方式");
 }
 
 fn track_menu(
@@ -393,6 +356,7 @@ fn track_menu(
     // SAFETY: menu 由本函数创建，使用完毕销毁。
     unsafe {
         let _ = DestroyMenu(menu);
+        menu_owner::finish();
         let _ = PostMessageW(Some(owner), WM_NULL, WPARAM(0), LPARAM(0));
     }
     command

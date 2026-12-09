@@ -74,8 +74,8 @@ Release profile 使用 fat LTO 与 strip。CPUI 为 Apache 2.0，分发包保留
 | 文件 | 值 |
 |---|---|
 | 可执行文件 | `cpui-desktop.exe` |
-| 大小 | 3,929,088 字节 |
-| SHA-256 | `01820333F6A8CFF4CBB48E72D6C64441403310CEDD627A017DE7D09828691BF5` |
+| 大小 | 3,936,768 字节 |
+| SHA-256 | `4E61E32ACC49E7E5F2FE99052D078367DA0371EC40C7847CFEBECCE78B0C5642` |
 
 ## 已验证与未验证
 

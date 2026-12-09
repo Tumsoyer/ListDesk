@@ -24,15 +24,14 @@ use windows_sys::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+    CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, FindWindowExW, GetClientRect, GetCursorPos, GetMessageW, HTTRANSPARENT,
-    HWND_MESSAGE, IDC_ARROW, IDI_APPLICATION, LoadCursorW, LoadIconW, MF_CHECKED, MF_SEPARATOR,
-    MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
-    SPI_GETWORKAREA, SW_SHOWNOACTIVATE, SetForegroundWindow, SetTimer, ShowWindow,
-    SystemParametersInfoW, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
-    TranslateMessage, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONUP,
-    WM_NCHITTEST, WM_NULL, WM_PAINT, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    HWND_MESSAGE, IDC_ARROW, IDI_APPLICATION, LoadCursorW, LoadIconW, MSG, PostMessageW,
+    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SPI_GETWORKAREA, SW_SHOWNOACTIVATE,
+    SetForegroundWindow, SetTimer, ShowWindow, SystemParametersInfoW, TPM_NONOTIFY, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY,
+    WM_ERASEBKGND, WM_LBUTTONUP, WM_DRAWITEM, WM_MEASUREITEM, WM_NCHITTEST, WM_NULL, WM_PAINT,
+    WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 /// 排查托盘时可用 CPUIDESKTOP_TRAY_LOG=1 打开临时日志。
@@ -429,6 +428,12 @@ unsafe extern "system" fn tray_wndproc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // 托盘菜单项是自绘的，测量与绘制消息由菜单模块处理，不再交给默认过程。
+    if umsg == WM_MEASUREITEM || umsg == WM_DRAWITEM {
+        if let Some(result) = crate::menu_owner::handle_message(umsg, lparam) {
+            return result;
+        }
+    }
     // 另一个副本启动时通过这个跨进程消息请求提示。
     if umsg == running_message() {
         show_toast("cpui-desktop", "已在运行，桌面由已启动的实例接管。");
@@ -469,34 +474,20 @@ fn show_menu(hwnd: HWND) {
     if menu.is_null() {
         return;
     }
-    let repair = wide("修复桌面层级");
-    let quit = wide("退出");
-    let write = wide("允许修改桌面项");
-    let hidden = wide("显示隐藏文件");
     let writable = WRITE
         .get()
         .is_some_and(|flag| flag.load(Ordering::Acquire));
     let showing_hidden = HIDDEN
         .get()
         .is_some_and(|flag| flag.load(Ordering::Acquire));
-    // SAFETY: 菜单句柄有效，文案以 NUL 结尾。
-    unsafe {
-        let flags = if writable {
-            MF_STRING | MF_CHECKED
-        } else {
-            MF_STRING
-        };
-        AppendMenuW(menu, flags, CMD_WRITE, write.as_ptr());
-        let flags = if showing_hidden {
-            MF_STRING | MF_CHECKED
-        } else {
-            MF_STRING
-        };
-        AppendMenuW(menu, flags, CMD_HIDDEN, hidden.as_ptr());
-        AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
-        AppendMenuW(menu, MF_STRING, CMD_REPAIR, repair.as_ptr());
-        AppendMenuW(menu, MF_STRING, CMD_QUIT, quit.as_ptr());
-    }
+    // 菜单仍是原生弹出菜单，项改为自绘只为把每行调高 6px。
+    let raw = menu as isize;
+    crate::menu_owner::begin(hwnd as isize);
+    crate::menu_owner::add_item(raw, CMD_WRITE, "允许修改桌面项", writable, false);
+    crate::menu_owner::add_item(raw, CMD_HIDDEN, "显示隐藏文件", showing_hidden, false);
+    crate::menu_owner::add_separator(raw);
+    crate::menu_owner::add_item(raw, CMD_REPAIR, "修复桌面层级", false, false);
+    crate::menu_owner::add_item(raw, CMD_QUIT, "退出", false, false);
     let mut point = POINT::default();
     // SAFETY: point 是本栈变量。
     unsafe {
@@ -518,6 +509,7 @@ fn show_menu(hwnd: HWND) {
     // SAFETY: menu 由本函数创建，使用完毕销毁。
     unsafe {
         DestroyMenu(menu);
+        crate::menu_owner::finish();
         PostMessageW(hwnd, WM_NULL, 0, 0);
     }
     match command as usize {
