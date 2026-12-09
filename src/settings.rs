@@ -5,10 +5,10 @@
 /// 列表视图的三档大小，与文件管理器列表模式的观感对齐。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum IconSize {
-    /// 小（默认）：16px 图标、22px 行高、2px 行距、12px 字号。
-    #[default]
+    /// 小：16px 图标、22px 行高、2px 行距、12px 字号。
     Small,
-    /// 中：24px 图标、30px 行高、2px 行距、13px 字号。
+    /// 中（默认）：24px 图标、30px 行高、2px 行距、13px 字号。
+    #[default]
     Medium,
     /// 大：32px 图标、40px 行高、3px 行距、15px 字号。
     Large,
@@ -54,7 +54,7 @@ pub struct Settings {
     pub takeover: bool,
     /// 改名、删除、新建等写操作开关，默认开启。
     pub write: bool,
-    /// 列表图标大小档位，默认「小」。
+    /// 列表图标大小档位，默认「中」。
     pub icon_size: IconSize,
     /// 桌面项排序依据，默认按名称。
     pub sort: SortKey,
@@ -79,7 +79,7 @@ impl Default for Settings {
         Self {
             takeover: true,
             write: true,
-            icon_size: IconSize::Small,
+            icon_size: IconSize::Medium,
             sort: SortKey::Name,
             descending: false,
             show_hidden: false,
@@ -120,7 +120,7 @@ mod tests {
             ),
             (32, 40.0, 3.0, 15.0)
         );
-        assert_eq!(IconSize::default(), IconSize::Small);
+        assert_eq!(IconSize::default(), IconSize::Medium);
     }
 
     #[test]
@@ -128,7 +128,7 @@ mod tests {
         let settings = Settings::default();
         assert!(settings.takeover);
         assert!(settings.write);
-        assert_eq!(settings.icon_size, IconSize::Small);
+        assert_eq!(settings.icon_size, IconSize::Medium);
         assert_eq!(settings.sort, SortKey::Name);
         assert!(!settings.descending);
         assert!(!settings.show_hidden);

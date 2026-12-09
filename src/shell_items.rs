@@ -156,9 +156,7 @@ fn visible_on_desktop(path: &Path, show_hidden: bool) -> bool {
         return true;
     }
     // SAFETY: path 是本进程持有的合法路径，转换为以 NUL 结尾的宽字符后只读。
-    let attrs = unsafe {
-        GetFileAttributesW(wide(path).as_ptr())
-    };
+    let attrs = unsafe { GetFileAttributesW(wide(path).as_ptr()) };
     if attrs == INVALID_FILE_ATTRIBUTES {
         return true;
     }
@@ -168,7 +166,6 @@ fn visible_on_desktop(path: &Path, show_hidden: bool) -> bool {
     }
     show_hidden && attrs & FILE_ATTRIBUTE_SYSTEM == 0
 }
-
 
 /// 按指定依据排序；文件夹始终在前，同值时按名称不区分大小写。
 pub fn sort_items(items: &mut [ShellItem], key: SortKey, descending: bool) {

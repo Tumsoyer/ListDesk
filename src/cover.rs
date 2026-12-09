@@ -12,7 +12,7 @@ use std::thread;
 use std::time::Duration;
 
 use windows_sys::core::BOOL;
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
 use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
@@ -27,7 +27,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetSystemMetrics, GetWindow, GetWindowLongPtrW, GetWindowTextW,
     GetWindowThreadProcessId, IsWindow, IsWindowVisible, PeekMessageW, SetWindowLongPtrW,
     SetWindowPos,
-    SM_CXSCREEN, SM_CYSCREEN, TranslateMessage,
+    SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA, SystemParametersInfoW, TranslateMessage,
 };
 
 /// 覆盖窗口标题，同时作为窗口枚举的标识。
@@ -57,6 +57,8 @@ static REPAIRING: AtomicBool = AtomicBool::new(false);
 static ORIGINAL_WNDPROC: AtomicIsize = AtomicIsize::new(0);
 /// 事件钩子只置位，真正的 SetWindowPos 在钩子线程里合并后执行。
 static NEEDS_REINSERT: AtomicBool = AtomicBool::new(false);
+/// 覆盖窗口已找到并完成首次层级校正；桌面列表从此处于可见位置。
+static READY: AtomicBool = AtomicBool::new(false);
 
 type WndProc = unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT;
 
@@ -118,19 +120,58 @@ pub fn cursor_position() -> Option<(f32, f32)> {
     Some((point.x as f32 / scale, point.y as f32 / scale))
 }
 
-/// 覆盖窗口的 CPUI 选项：铺满主屏但少一行，任务栏始终可见。
-/// CPUI 的尺寸与位置都是逻辑像素，系统指标是物理像素，必须先按 DPI 换算。
+/// 主屏工作区（物理像素）换算成逻辑左上角与尺寸；任务栏已由系统从工作区里排除。
+fn work_area_logical(rect: RECT, dpi: u32) -> Option<(f32, f32, f32, f32)> {
+    let scale = scale_of(dpi);
+    let width = (rect.right - rect.left) as f32 / scale;
+    let height = (rect.bottom - rect.top) as f32 / scale;
+    if width < 1.0 || height < 1.0 {
+        return None;
+    }
+    Some((
+        rect.left as f32 / scale,
+        rect.top as f32 / scale,
+        width,
+        height,
+    ))
+}
+
+/// 读取主屏工作区并换算成逻辑像素。
+fn work_area(dpi: u32) -> Option<(f32, f32, f32, f32)> {
+    let mut rect = RECT::default();
+    // SAFETY: rect 是本栈变量；SPI_GETWORKAREA 只把工作区矩形写入其中。
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            &mut rect as *mut _ as *mut std::ffi::c_void,
+            0,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    work_area_logical(rect, dpi)
+}
+
+/// 覆盖窗口的 CPUI 选项：铺满主屏工作区，任务栏始终可见。
+/// 用工作区而不是整屏高度，4K 200% 等缩放下最后一行图标才不会落进任务栏。
+/// CPUI 的尺寸与位置都是逻辑像素，系统工作区是物理像素，必须先按 DPI 换算。
 pub fn options() -> cpui::Options {
-    // SAFETY: 只读系统指标，无参数。
-    let width = unsafe { GetSystemMetrics(SM_CXSCREEN) };
-    // SAFETY: 只读系统指标，无参数。
-    let height = unsafe { GetSystemMetrics(SM_CYSCREEN) };
     // SAFETY: 只读系统 DPI，无参数。
     let dpi = unsafe { GetDpiForSystem() };
-    let (width, height) = logical_size((width, height), dpi);
+    let (x, y, width, height) = work_area(dpi).unwrap_or_else(|| {
+        // 取工作区失败时退回整屏减一行，保持与旧版一致的保守高度。
+        // SAFETY: 只读系统指标，无参数。
+        let width = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+        // SAFETY: 只读系统指标，无参数。
+        let height = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+        let (width, height) = logical_size((width, height), dpi);
+        (0.0, 0.0, width, (height.ceil() - 1.0).max(1.0))
+    });
     cpui::Options::new(COVER_TITLE)
-        .size(width.ceil(), (height.ceil() - 1.0).max(1.0))
-        .position(0, 0)
+        .size(width.ceil(), height.ceil())
+        .position(x.round() as i32, y.round() as i32)
         .resizable(false)
         .decorations(false)
         .transparent(false)
@@ -206,13 +247,21 @@ struct FindWorkerCtx {
     found: HWND,
 }
 
-/// Explorer 桌面宿主：优先 Progman，其次带 SHELLDLL_DefView 的 WorkerW。
+/// Explorer 桌面图标宿主：SHELLDLL_DefView 实际所在的窗口。
+/// Windows 10 壁纸轮播或 Explorer 重启后，图标视图会挂到 Progman 上方的 WorkerW 里；
+/// 只固定用 Progman 会把覆盖层插到图标窗口下面，出现「已提示启动、看到的仍是原生桌面」。
 fn desktop_host() -> HWND {
-    let progman = "Progman\0".encode_utf16().collect::<Vec<_>>();
+    let progman_class = "Progman\0".encode_utf16().collect::<Vec<_>>();
+    let view_class = "SHELLDLL_DefView\0".encode_utf16().collect::<Vec<_>>();
     // SAFETY: 类名以 NUL 结尾，FindWindowW 只在调用期间读取。
-    let host = unsafe { FindWindowW(progman.as_ptr(), ptr::null()) };
-    if !host.is_null() {
-        return host;
+    let progman = unsafe { FindWindowW(progman_class.as_ptr(), ptr::null()) };
+    if !progman.is_null() {
+        // SAFETY: 类名以 NUL 结尾，FindWindowExW 只在调用期间读取。
+        let view =
+            unsafe { FindWindowExW(progman, ptr::null_mut(), view_class.as_ptr(), ptr::null()) };
+        if !view.is_null() {
+            return progman;
+        }
     }
     let mut ctx = FindWorkerCtx {
         found: ptr::null_mut(),
@@ -224,7 +273,11 @@ fn desktop_host() -> HWND {
             &mut ctx as *mut FindWorkerCtx as LPARAM,
         );
     }
-    ctx.found
+    if !ctx.found.is_null() {
+        return ctx.found;
+    }
+    // 没有找到图标视图时退回 Progman，保证覆盖层仍在桌面区域而不是压到普通窗口上面。
+    progman
 }
 
 unsafe extern "system" fn enum_find_worker(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -248,6 +301,59 @@ unsafe extern "system" fn enum_find_worker(hwnd: HWND, lparam: LPARAM) -> BOOL {
 
 fn eq_ascii(units: &[u16], text: &str) -> bool {
     units.len() == text.len() && units.iter().zip(text.encode_utf16()).all(|(a, b)| *a == b)
+}
+
+/// 覆盖窗口是否已就位；启动提示据此判断桌面是否已切换为列表视图。
+pub fn is_ready() -> bool {
+    READY.load(Ordering::Acquire)
+}
+
+struct AboveCtx {
+    target: HWND,
+    host: HWND,
+    reached: bool,
+}
+
+/// 桌面是否真正被接管：覆盖窗口在 z-order 里排在图标宿主之上。
+/// 仅看 `IsWindowVisible` 会把「窗口可见但被原生桌面挡住」误判为接管成功。
+fn desktop_takeover(hwnd: HWND) -> bool {
+    let host = desktop_host();
+    if host.is_null() {
+        // 找不到桌面宿主时退化为可见性判断。
+        // SAFETY: hwnd 是本进程有效窗口，只查询可见状态。
+        return unsafe { IsWindowVisible(hwnd) } != 0;
+    }
+    above_in_zorder(hwnd, host)
+}
+
+/// EnumWindows 按 z-order 从上到下遍历顶层窗口；先遇到 target 说明它在 host 之上。
+fn above_in_zorder(target: HWND, host: HWND) -> bool {
+    let mut ctx = AboveCtx {
+        target,
+        host,
+        reached: false,
+    };
+    // SAFETY: 回调只在本次调用期间借用 ctx。
+    unsafe {
+        EnumWindows(
+            Some(enum_check_above),
+            &mut ctx as *mut AboveCtx as LPARAM,
+        );
+    }
+    ctx.reached
+}
+
+unsafe extern "system" fn enum_check_above(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    // SAFETY: lParam 是调用方在栈上传入的上下文指针，回调期间有效。
+    let ctx = unsafe { &mut *(lparam as *mut AboveCtx) };
+    if hwnd == ctx.target {
+        ctx.reached = true;
+        return 0;
+    }
+    if hwnd == ctx.host {
+        return 0;
+    }
+    1
 }
 
 /// 桌面宿主上方紧邻的窗口。把覆盖窗口插到它后面，结果就是「桌面之上、普通窗口之下」；
@@ -291,9 +397,9 @@ unsafe extern "system" fn cover_wndproc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    // 右键菜单是自绘的，测量与绘制消息由本模块处理，不再转给 winit。
+    // 右键菜单项是自绘的，测量与绘制消息由菜单模块处理，不再转给 winit。
     if umsg == WM_MEASUREITEM || umsg == WM_DRAWITEM {
-        if let Some(result) = crate::ctxmenu::handle_owner_draw(umsg, wparam, lparam) {
+        if let Some(result) = crate::menu_owner::handle_message(umsg, lparam) {
             return result;
         }
     }
@@ -347,8 +453,29 @@ unsafe extern "system" fn reorder_proc(
     }
 }
 
+/// 按真实 z-order 更新接管状态；首次接管成功时唤醒 CPUI 重绘。
+///
+/// Win10 上首帧可能发生在窗口被移到桌面宿主之上以前，之后没有新的绘制请求，
+/// 桌面图标会空白到用户手动刷新；这里唤醒一帧，并由调用方稍后再补一次。
+fn refresh_ready(
+    hwnd: HWND,
+    waker: &cpui::Waker,
+    ready: &mut bool,
+    confirm: &mut Option<std::time::Instant>,
+) {
+    let now = desktop_takeover(hwnd);
+    READY.store(now, Ordering::Release);
+    if now && !*ready {
+        *ready = true;
+        waker.wake();
+        *confirm = Some(std::time::Instant::now());
+    } else if !now {
+        *ready = false;
+    }
+}
+
 /// 后台等待窗口出现、安装子类，并监听前台/最小化事件做层级校正。
-pub fn attach_and_watch(stop: Arc<AtomicBool>) {
+pub fn attach_and_watch(stop: Arc<AtomicBool>, waker: cpui::Waker) {
     let hwnd = loop {
         if stop.load(Ordering::Acquire) {
             return;
@@ -375,6 +502,10 @@ pub fn attach_and_watch(stop: Arc<AtomicBool>) {
         return;
     }
     reinsert(hwnd);
+    // 用真实 z-order 判定接管结果，避免「窗口可见但被原生桌面挡住」时误报就绪。
+    let mut ready = false;
+    let mut confirm: Option<std::time::Instant> = None;
+    refresh_ready(hwnd, &waker, &mut ready, &mut confirm);
 
     // SAFETY: 回调无捕获、只置原子位；OUTOFCONTEXT 回调发生在注册线程的消息队列。
     let hook = unsafe {
@@ -404,6 +535,8 @@ pub fn attach_and_watch(stop: Arc<AtomicBool>) {
     let debounce = Duration::from_millis(40);
     let mut pending = false;
     let mut since = std::time::Instant::now();
+    // 每秒健康检查：Explorer 重启或层级被其他程序打乱后重新插入并刷新就绪状态。
+    let mut checked = std::time::Instant::now();
     while !stop.load(Ordering::Acquire) {
         if NEEDS_REINSERT.swap(false, Ordering::AcqRel) {
             pending = true;
@@ -411,7 +544,18 @@ pub fn attach_and_watch(stop: Arc<AtomicBool>) {
         }
         if pending && since.elapsed() >= debounce {
             reinsert(hwnd);
+            refresh_ready(hwnd, &waker, &mut ready, &mut confirm);
             pending = false;
+        }
+        if checked.elapsed() >= Duration::from_secs(1) {
+            reinsert(hwnd);
+            refresh_ready(hwnd, &waker, &mut ready, &mut confirm);
+            checked = std::time::Instant::now();
+        }
+        // 接管成功后稍后再唤醒一次，覆盖 Win10 上首帧呈现与层级校正的时序差异。
+        if confirm.is_some_and(|at| at.elapsed() >= Duration::from_millis(150)) {
+            waker.wake();
+            confirm = None;
         }
         // SAFETY: MSG 由系统填充，DispatchMessage 用同一条消息。
         let mut msg: MSG = unsafe { std::mem::zeroed() };
@@ -451,5 +595,33 @@ mod tests {
         let (w, h) = logical_size((2560, 1440), 144);
         assert!((w - 1706.6667).abs() < 0.01);
         assert!((h - 960.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn work_area_excludes_taskbar_at_high_dpi() {
+        // 4K 200%：底部任务栏高 96px 物理像素，工作区高 2064px。
+        let bottom_taskbar = RECT {
+            left: 0,
+            top: 0,
+            right: 3840,
+            bottom: 2064,
+        };
+        assert_eq!(
+            work_area_logical(bottom_taskbar, 192),
+            Some((0.0, 0.0, 1920.0, 1032.0))
+        );
+        // 左侧任务栏同样按 DPI 换算工作区左上角。
+        let left_taskbar = RECT {
+            left: 96,
+            top: 0,
+            right: 3840,
+            bottom: 2160,
+        };
+        assert_eq!(
+            work_area_logical(left_taskbar, 192),
+            Some((48.0, 0.0, 1872.0, 1080.0))
+        );
+        // 空矩形视为读取失败，由调用方回退整屏尺寸。
+        assert_eq!(work_area_logical(RECT::default(), 96), None);
     }
 }

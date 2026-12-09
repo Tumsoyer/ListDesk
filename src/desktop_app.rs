@@ -45,6 +45,17 @@ fn action_log(message: &str) {
     }
 }
 
+/// 剪贴板序号：每次复制/剪切都会递增，用来判断「刷新」后剪贴板是否已更新。
+fn clipboard_sequence() -> u32 {
+    // SAFETY: 只读取当前窗口站的剪贴板序号，不修改任何状态。
+    unsafe { windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber() }
+}
+
+/// 序号与「刷新」时一致则粘贴失效；重新复制/剪切后序号变化，粘贴自动恢复。
+fn paste_blocked(invalid: Option<u32>, current: u32) -> bool {
+    invalid == Some(current)
+}
+
 /// 字符下标转字节下标；越界时取字符串末尾。
 fn byte_at(text: &str, index: usize) -> usize {
     text.char_indices()
@@ -127,6 +138,8 @@ pub struct DesktopApp {
     last_delete: Vec<PathBuf>,
     redo_delete: Vec<PathBuf>,
     pending_refresh: bool,
+    /// 右键「刷新」时记下的剪贴板序号；序号未变化则不再提供粘贴。
+    paste_invalid: Option<u32>,
     pending_shift_delete: bool,
     pending_properties: bool,
     pending_copy_path: Option<bool>,
@@ -142,6 +155,7 @@ pub struct DesktopApp {
     repair: Arc<AtomicBool>,
     write_flag: Arc<AtomicBool>,
     show_hidden_flag: Arc<AtomicBool>,
+    painted: Arc<AtomicBool>,
     tray_started: bool,
     waker: Option<Waker>,
     notified: bool,
@@ -181,6 +195,7 @@ impl DesktopApp {
             last_delete: Vec::new(),
             redo_delete: Vec::new(),
             pending_refresh: false,
+            paste_invalid: None,
             pending_shift_delete: false,
             pending_properties: false,
             pending_copy_path: None,
@@ -196,6 +211,7 @@ impl DesktopApp {
             repair: Arc::new(AtomicBool::new(false)),
             write_flag: Arc::new(AtomicBool::new(settings.write)),
             show_hidden_flag: Arc::new(AtomicBool::new(settings.show_hidden)),
+            painted: Arc::new(AtomicBool::new(false)),
             tray_started: false,
             waker: None,
             notified: false,
@@ -243,6 +259,22 @@ impl DesktopApp {
         self.rename_last_press = None;
         self.stop_blink();
         self.relayout();
+    }
+
+    /// 壁纸按窗口的物理绘制尺寸解码，CPUI 就不会再为它常驻一份缩小的副本。
+    /// 窗口尺寸未知（首帧 ui 还没运行）时先不加载，等尺寸确定后再取。
+    fn load_wallpaper(&mut self) {
+        if self.window_size.0 <= 0.0 || self.window_size.1 <= 0.0 {
+            return;
+        }
+        let scale = cover::dpi_scale();
+        // 向下取整：CPUI 按四舍五入计算绘制尺寸，这里宁可少一像素，
+        // 保证绘制尺寸不小于位图尺寸，不会触发副本。
+        let target = (
+            (self.window_size.0 * scale).floor().max(1.0) as u32,
+            (self.window_size.1 * scale).floor().max(1.0) as u32,
+        );
+        self.wallpaper = wallpaper::load(Some(target));
     }
 
     fn clear_selection(&mut self) {
@@ -533,6 +565,10 @@ impl DesktopApp {
             action_log("paste_skip readonly");
             return;
         }
+        if self.paste_invalidated() {
+            action_log("paste_skip invalidated");
+            return;
+        }
         let Some(files) = clipboard::files() else {
             action_log("paste_skip empty_clipboard");
             return;
@@ -552,6 +588,18 @@ impl DesktopApp {
             }
             Err(error) => action_log(&format!("paste_fail error={error}")),
         }
+    }
+
+    /// 当前剪贴板是否仍处于「刷新」时刻的内容；是则粘贴不再可用。
+    fn paste_invalidated(&self) -> bool {
+        paste_blocked(self.paste_invalid, clipboard_sequence())
+    }
+
+    /// 桌面右键「刷新」：刷新视图并让当前剪贴板不再可粘贴。
+    fn invalidate_paste_and_refresh(&mut self) {
+        self.paste_invalid = Some(clipboard_sequence());
+        action_log("paste_invalidated");
+        self.refresh();
     }
 
     fn rows_per_column(&self) -> usize {
@@ -732,6 +780,9 @@ impl DesktopApp {
         };
         let position = self.pending_menu_pos.take();
         let hwnd = cover::find_cover_window().unwrap_or(std::ptr::null_mut());
+        // 只有可写、有文件剪贴板，且没有因「刷新」失效时才提供「粘贴」。
+        let can_paste =
+            self.settings.write && !self.paste_invalidated() && clipboard::files().is_some();
         let action = ctxmenu::show(
             &path,
             background,
@@ -742,6 +793,7 @@ impl DesktopApp {
             self.settings.descending,
             !self.last_delete.is_empty(),
             !self.redo_delete.is_empty(),
+            can_paste,
             self.selection.len() > 1,
             position,
         );
@@ -752,8 +804,9 @@ impl DesktopApp {
             Action::Copy => self.copy_selected(false),
             Action::Cut => self.copy_selected(true),
             Action::Refresh => self.refresh(),
-            Action::Quit => self.quit.store(true, std::sync::atomic::Ordering::Release),
+            Action::RefreshAndInvalidatePaste => self.invalidate_paste_and_refresh(),
             Action::Paste => self.paste(),
+            Action::Quit => self.quit.store(true, std::sync::atomic::Ordering::Release),
             Action::NewFolder => {
                 if self.settings.write {
                     match shell_items::new_folder() {
@@ -1098,6 +1151,10 @@ impl App for DesktopApp {
         if size != self.window_size {
             self.window_size = size;
             self.relayout();
+            // 首帧 ui 运行后才知道窗口尺寸；此前壁纸按全尺寸解码会多占一份副本。
+            if self.started {
+                self.load_wallpaper();
+            }
         }
         // ui() 每帧可能多遍，只有第一遍会给出输入；这里只做事件转交。
         let input = ui.input();
@@ -1410,6 +1467,8 @@ impl App for DesktopApp {
                 self.rename_hit = Some((Rect::new(text_x, box_y, box_width, box_height), offsets));
             }
         }
+        self.painted
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 
     fn update(&mut self, app: &mut AppControl<'_>) {
@@ -1441,7 +1500,20 @@ impl App for DesktopApp {
             self.started = true;
             app.open_window(Window::MAIN, cover::options());
             let stop = Arc::clone(&self.stop);
-            std::thread::spawn(move || cover::attach_and_watch(stop));
+            let waker = app.waker();
+            std::thread::spawn(move || cover::attach_and_watch(stop, waker));
+            let painted = Arc::clone(&self.painted);
+            std::thread::spawn(move || {
+                // 覆盖层插到桌面宿主上方且至少画出过一帧，才提示启动成功。
+                while !(cover::is_ready()
+                    && painted.load(std::sync::atomic::Ordering::Acquire))
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                // 留一点时间让首帧真正呈现到屏幕。
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                tray::notify("cpui-desktop", "已启动，桌面已切换为列表视图。");
+            });
             self.refresh();
             if let Some(waker) = &self.waker {
                 self.watch = shell_items::desktop_dirs()
@@ -1450,9 +1522,9 @@ impl App for DesktopApp {
                         folderwatch::start(&dir, waker.clone(), Arc::clone(&self.stop))
                     })
                     .collect();
-                self.wallpaper = wallpaper::load();
                 self.wallpaper_watch = wallpaper::watch(waker.clone(), Arc::clone(&self.stop));
             }
+            self.load_wallpaper();
         } else if self.started {
             // 菜单延后到下一帧，右键时新选中项的底色已经显示出来。
             self.show_pending_menu();
@@ -1470,7 +1542,7 @@ impl App for DesktopApp {
                 .as_ref()
                 .is_some_and(wallpaper::Watch::take_changed)
             {
-                self.wallpaper = wallpaper::load();
+                self.load_wallpaper();
             }
             if self.quit.load(std::sync::atomic::Ordering::Acquire) {
                 app.quit();
@@ -1554,6 +1626,14 @@ mod tests {
             }
         }
         count
+    }
+
+    #[test]
+    fn paste_invalidation_only_blocks_the_same_clipboard_sequence() {
+        // 序号与「刷新」时相同才失效；重新复制/剪切后序号变化即恢复。
+        assert!(paste_blocked(Some(7), 7));
+        assert!(!paste_blocked(Some(7), 8));
+        assert!(!paste_blocked(None, 7));
     }
 
     #[test]

@@ -1,0 +1,163 @@
+# 开发说明
+
+## 技术基线
+
+- Rust edition 2024，`rust-version = 1.89`；二进制名 `cpui-desktop`，版本 `0.1.0`，不发布到 crates.io。
+- 绘制与窗口：`cpui 0.1.4`（启用 `jpeg` 特性），纯 CPU 光栅化。
+- Win32：`windows 0.62` 负责 shell / COM / GDI+ / DWM 等高层接口，`windows-sys 0.61` 负责
+  窗口、注册表、线程、输入、剪贴板等底层调用。
+- Release profile：fat LTO、strip、`codegen-units = 1`、`panic = "abort"`；
+  发布版使用 `windows_subsystem = "windows"`，调试版保留 stderr。
+
+CPUI 0.1.4 没有公开窗口句柄、显示器 API、系统托盘、全局热键与单实例互斥，
+`ContextMenu` 只是自绘控件。因此本项目自带 Win32 层：`cover` 管窗口与层级，
+`tray` 管托盘与气泡，`single_instance` 管互斥，`ctxmenu` + `menu_owner` 管右键菜单。
+改动这些模块时不要假设 CPUI 会提供对应能力。
+
+## 进程模型
+
+`src/main.rs`：先 `single_instance::acquire()`；第二个副本调用 `tray::notify_running_instance()`
+请求运行实例弹气泡后返回。首个副本用默认设置启动
+`cpui::run_in_background(Options::new("cpui-desktop"), DesktopApp::new(settings))`。
+
+`DesktopApp` 的 `update` 在首帧用 `app.open_window(Window::MAIN, cover::options())`
+打开覆盖窗口（标题 `cpui-desktop-cover`），随后：
+
+1. 起后台线程 `cover::attach_and_watch`：找到 HWND、安装窗口子类与 WinEvent 钩子并周期校正；
+2. 等 `cover::is_ready()` 后弹「已启动」气泡；
+3. 为用户桌面与公共桌面各起一个 `folderwatch`；
+4. 起 `wallpaper::watch`，并按当前窗口尺寸加载壁纸。
+
+之后主循环由 CPUI 驱动，没有定时轮询业务；后台线程只通过 `Waker` 唤醒界面。
+鼠标、键盘、右键与拖放先进入 `pending_*` 字段，在同一帧的 `update` 里处理并重绘，
+选中反馈不等待额外唤醒。退出由 `stop` 标志与 `Waker` 让主循环结束。
+
+## 模块职责
+
+| 模块 | 职责 |
+|---|---|
+| `main.rs` | 单实例、默认设置、启动 CPUI 主循环 |
+| `desktop_app.rs` | 应用状态、输入分发、选择、改名、刷新、菜单动作、绘制、生命周期 |
+| `cover.rs` | 覆盖窗口选项、HWND 查找、z-order 校正、DPI 与逻辑/物理坐标换算、鼠标回退位置 |
+| `shell_items.rs` | shell 命名空间枚举、图标提取、显示名、排序、打开、属性、删除、新建文档 |
+| `layout.rs` | 纯函数列表布局：列宽、行位置、命中与选中移动 |
+| `ctxmenu.rs` | 三套菜单的命令集与弹出流程，菜单动作的 `Action` 枚举 |
+| `menu_owner.rs` | `MF_OWNERDRAW` 菜单外壳与项绘制、按显示器 DPI 的度量、DWM 圆角 |
+| `clipboard.rs` | `CF_HDROP` 读写与剪贴板序号 |
+| `folderwatch.rs` | `ReadDirectoryChangesW` 监视桌面目录并合并唤醒 |
+| `wallpaper.rs` | 壁纸路径、GDI+ 解码与缩放、注册表变化监视 |
+| `tray.rs` | `Shell_NotifyIcon`、托盘菜单、自绘气泡、二次启动通知 |
+| `settings.rs` | 进程内设置与三档图标常量 |
+| `single_instance.rs` | 会话级命名互斥体 |
+
+## 窗口与层级
+
+- **取 HWND**：CPUI 不暴露句柄，`cover::find_cover_window` 在本进程内按标题枚举顶层窗口，
+  结果缓存在 `COVER_HWND`；窗口失效后重新枚举。
+- **窗口选项**：按主屏工作区（物理像素）换算成逻辑尺寸后铺满，`WS_POPUP`、无边框、
+  不抢焦点、不进任务栏、不透明、不穿透。
+- **层级**：不用 `WS_EX_TOPMOST`。子类拦截 `WM_WINDOWPOSCHANGING`，把请求的插入位置改成
+  「桌面宿主上方紧邻的窗口之后」；已经正确时保留 `SWP_NOZORDER`。
+- **宿主发现**：先找 Progman 下的 `SHELLDLL_DefView`；找不到再枚举 WorkerW。
+  Win32 的 `SetWindowPos(hwnd, insert_after, …)` 是把窗口放到 `insert_after` 下方，方向不能反。
+- **事件驱动**：`SetWinEventHook` 监听前台切换、最小化结束与 z-order 变化，
+  只置位 `NEEDS_REINSERT`，由钩子线程合并后执行 `reinsert`；另有一秒级自检兜底。
+- **坐标**：CPUI 用逻辑像素，系统指标与鼠标位置是物理像素。
+  `cover::dpi_scale()` / `window_dpi_scale()` 读取 DPI；`logical_to_screen` 用 `ClientToScreen`
+  转物理；`cursor_position` 用 `GetCursorPos` + `ScreenToClient` 转回逻辑。
+
+## 渲染
+
+- **壁纸**：`wallpaper::load(Some(target))` 用 GDI+ 解码，目标尺寸为
+  `min(原图, floor(逻辑尺寸 × DPI))`；用 `InterpolationModeHighQualityBilinear` 与
+  `PixelOffsetModeHighQuality` 缩放，锁定位图后转 RGBA，交给 `Bitmap::from_rgba`。
+  任何一步失败回退 CPUI 的全尺寸 JPEG / PNG 解码。这样 CPUI 不会为「绘制尺寸小于位图」
+  再生成一份常驻的平均缩放副本。
+- **列表**：`layout::list_layout` 是纯函数，输入名称、窗口尺寸、图标框、行高、行距与字宽估算，
+  输出每项的矩形；列宽取该列最长名称。桌面项图标按物理像素取图，绘制时缩放到逻辑图标框。
+- **标签**：shell 图标还原预乘 alpha；标签在浅色壁纸上带淡描边与右下方投影。
+- **改名层**：选区按真实字形宽度计算；光标 1 物理像素、约 530ms 闪烁；IME 预编辑文本
+  与候选位置由 `ui.set_ime_caret` 跟随插入点。
+- **选中**：多选统一画底色，主项记录光标位置；剪切项整体降透明度。
+
+## 输入与文件操作
+
+- **鼠标**：单击选中；双击用 500ms 判定，只打开被点项并收拢为单选；选中项慢点一次进入改名；
+  右键先把选中底色切到该项再弹菜单。
+- **键盘**：方向键与 Home/End/PageUp/PageDown 移动，Shift 扩选；Enter 打开、F2 改名、
+  F5 / `Ctrl+R` 刷新、Delete / `Shift+Delete` 删除、`Ctrl+Z/Y` 撤销重做、`Alt+Enter` 属性、
+  `Shift+F10` 菜单、`Ctrl+C/X/V` 剪贴板、路径复制与三档图标切换。
+- **改名**：默认选主名（文件不含最后一个扩展名与前面的点）；输入不带扩展名时保留原扩展名；
+  回车或点击别处提交；F2 以外的慢点路径与双击判定共用计时。
+- **剪贴板**：`CF_HDROP` 与 Explorer 互通，Shell 路径统一反斜杠（否则
+  `SHCreateItemFromParsingName` 返回 `0x80070057`）。复制可重复粘贴并追加序号；
+  桌面空白菜单的「刷新」记录当前剪贴板序号，序号未变化前不提供粘贴。
+- **删除与撤销**：删除走 shell 文件操作并允许进回收站；撤销按原始路径从回收站还原，
+  重做重新删除最近一项。批量操作与单项共用同一条 `selected_paths` 链路。
+- **拖入**：CPUI 的拖放落到 `pending_drops`，写开关打开时复制到桌面目录，同名追加序号。
+- **新建文档**：使用内置空白模板生成文本文档、Word、Excel、PowerPoint 文件，不依赖 Office。
+
+## 菜单系统
+
+`ctxmenu.rs` 定义三套命令集（桌面项、桌面空白、托盘）与 `Action`；弹出统一用
+`CreatePopupMenu` + `TrackPopupMenu`，项由 `menu_owner` 自绘：
+
+- 行高比系统默认增加 6px，行高基准是实测 22px，不用 `SM_CYMENU` 的 20px。
+- 行高、宽度补偿、字号、分隔线与箭头按窗口所在显示器的 DPI 同比缩放；
+  宽度补偿只对差值取整一次，避免 125% / 175% 双重取整漂移。
+- 菜单外壳用 UxTheme 部件重绘背景、边框、分隔线、悬停、勾选栏与箭头，
+  并向 DWM 申请小圆角；Win10 上申请失败时按窗口区域裁切。
+- 子菜单重建后重新绑定绘制并再次申请圆角；箭头为 1 逻辑像素线宽的线条式折线，
+  整窗重绘消除系统重复箭头。
+- 桌面空白菜单宽度在原生基础上加宽 15%，首末项留白对称。
+
+不要换回 `IContextMenu`：桌面项「重命名」会交给不存在的视图，空白菜单会同步加载
+第三方 Shell 扩展、右键后转圈。也不要换成 CPUI 的自绘 `ContextMenu`，它拿不到原生条目。
+
+## 托盘与单实例
+
+- 托盘在后台线程创建 `HWND_MESSAGE` 窗口与 `Shell_NotifyIcon` 条目，固定 GUID 身份，
+  重启或换目录后仍是同一条目。回调消息是 `WM_APP + 1`，菜单走同一套 `menu_owner`。
+- 气泡是自绘置顶窗口：`HTTRANSPARENT` 鼠标穿透、箭头光标、定时销毁。
+- 二次启动通知：第二个副本按消息窗口类名找到运行实例的隐藏窗口，投递注册消息，
+  实例收到后弹「已在运行」气泡。
+- 退出走托盘或桌面空白菜单，置 `stop` 后 `Waker` 唤醒主循环结束；`tray::shutdown` 移除图标。
+
+## 设置与生命周期
+
+设置全部在内存，不读写配置文件：接管开关、写开关、三档图标、排序依据与方向、隐藏文件。
+默认开启接管与写操作、中图标、名称升序、不显示隐藏文件。关闭写开关只拦截改名、删除、
+粘贴、新建与拖入，选中、打开、复制、刷新不受影响。重启恢复默认。
+
+## 构建、测试与发布
+
+```bash
+cargo check --offline --all-targets
+cargo test --offline
+cargo build --release --offline
+```
+
+单元测试覆盖纯布局、三档常量、排序与文件夹优先、DPI 换算（含 3840×2160 @ 200% 与
+3840×2064 工作区）、菜单度量（96–240 DPI）、改名辅助、剪贴板去重、回收站元数据等。
+界面行为用 `PrintWindow(hwnd, memdc, 2)` 抓帧验证；层级必须在 Win+D、切换程序、
+开关菜单后实测；内存用真机静置采样，区分启动解码峰值与静置常驻值。
+
+发布：`dist/cpui-desktop/` 放 exe、README、`SHA256SUMS.txt`、`CPUI-LICENSE`、`CPUI-NOTICE`；
+打包 `dist/cpui-desktop-x64.zip`；同步根 README 与 dist 副本的产物大小与 SHA-256。
+
+## 调试
+
+- 层级：`CPUIDESKTOP_COVER_LOG=1`，日志写 `%TEMP%\cpui-desktop-cover.log`。
+- 键盘与剪贴板链路：`%TEMP%\cpui-desktop-actions.log`，只记动作，不记输入文本。
+- 代码里 `#![allow(unsafe_code)]` 只开在 Win32 模块；新增 unsafe 尽量收在模块内的小函数，
+  用 `// SAFETY:` 说明句柄与缓冲区生命周期。
+
+## 已知边界与待验证项
+
+- 只实现主屏工作区，多显示器逐屏绘制、跨屏 DPI 切换未实现。
+- 只有列表视图：没有图标网格、图标拖动、视图切换、「查看」菜单。
+- 只支持 x64；其他 Windows 版本与 ARM64 未验证。
+- 从 Explorer 反向粘贴、`Ctrl+X` 跨目录移动未真机验证。
+- 壁纸热切换后的跟随链路代码已接，尚未真机换壁纸确认。
+- 启动时间、8 小时稳定性采样、运行中修改缩放比例尚未验证。
+- Win10 的菜单圆角、悬停与箭头兼容实现已完成并有单测，仍待在 Win10 真机抓帧确认。
