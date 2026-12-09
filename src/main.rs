@@ -11,6 +11,9 @@ mod desktop_app;
 mod folderwatch;
 mod layout;
 mod menu_owner;
+// 调试用菜单实验台，只在调试构建里编译。
+#[cfg(debug_assertions)]
+mod menu_lab;
 mod settings;
 mod shell_items;
 mod single_instance;
@@ -20,6 +23,12 @@ mod wallpaper;
 use cpui::Options;
 
 fn main() -> Result<(), cpui::Error> {
+    // 调试构建可以用 --menu-lab 单独弹一个菜单，排查菜单绘制问题时不必接管桌面。
+    #[cfg(debug_assertions)]
+    if std::env::args().any(|arg| arg == "--menu-lab") {
+        menu_lab::run();
+        return Ok(());
+    }
     if !single_instance::acquire() {
         eprintln!("ListDesk 已在运行");
         // 第二个副本没有托盘图标，请求运行中的实例弹气泡提示。

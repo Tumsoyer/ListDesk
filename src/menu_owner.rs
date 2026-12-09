@@ -11,7 +11,7 @@
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::mem::size_of;
-use std::sync::Once;
+use std::sync::{Once, OnceLock};
 
 use windows::Win32::Graphics::GdiPlus::{
     GdipAddPathArc, GdipAddPathLine, GdipClosePathFigure, GdipCreateFromHDC, GdipCreatePath,
@@ -94,12 +94,18 @@ const WIDE_MENU_RATIO: f32 = 1.15;
 
 const MENU_CLASS: [u16; 5] = [b'M' as u16, b'e' as u16, b'n' as u16, b'u' as u16, 0];
 const DWMWCP_ROUNDSMALL_VALUE: DWM_WINDOW_CORNER_PREFERENCE = 3;
-/// 菜单窗口的私有消息：本轮系统绘制完成后补画子菜单箭头。
+/// 菜单窗口的私有消息：在 `WM_DRAWITEM` 之外做一次整窗合图。
 ///
 /// 菜单窗口的绘制由 user32 在菜单消息循环内直接完成，不会给窗口过程派发
-/// `WM_PAINT`/`WM_MOUSEMOVE`，因此只能在 `WM_DRAWITEM` 里投递该消息，
-/// 等系统画完（可能已用高亮色画了箭头）再覆盖成菜单文字色。
+/// `WM_PAINT`/`WM_MOUSEMOVE`（Win11 实测），因此只能在 `WM_DRAWITEM` 里投递该消息，
+/// 等系统画完（可能已用高亮色画了箭头）再整窗覆盖成菜单主题色与文字。
 const WM_MENU_REPAINT_ARROW: u32 = 0x8000 + 0x51;
+/// 延迟合图用的定时器 ID（取一个不太可能与 user32 内部定时器撞车的值）。
+const COMPOSE_TIMER: usize = 0x4C44;
+/// 延迟合图的间隔与最多重排轮数：窗口首次定尺寸、系统首帧绘制都可能晚于
+/// 本次 `WM_DRAWITEM`，用几轮幂等整窗合图把最终画面补上（内容相同，重复绘制不可见）。
+const COMPOSE_DELAY_MS: u32 = 20;
+const COMPOSE_MAX_ROUNDS: u32 = 8;
 
 /// 当前线程正在显示的菜单里的一项。
 struct Entry {
@@ -126,6 +132,10 @@ struct MenuLayout {
     wide: bool,
     /// 是否已申请 DWM 圆角。
     rounded: bool,
+    /// 上次绘制时看到的窗口尺寸；变化时说明首帧绘制发生在窗口定尺寸之前。
+    size: Option<(i32, i32)>,
+    /// 已经排过的延迟整窗合图轮数，避免窗口始终不可见时无限重试。
+    compose_rounds: u32,
     /// 菜单窗口的原子类过程；用于把系统消息原样转发。
     original: isize,
 }
@@ -166,6 +176,46 @@ fn item_row_height(dpi: u32) -> i32 {
 }
 
 static GDIPLUS: Once = Once::new();
+
+/// 排查菜单首帧绘制时可用 LISTDESK_MENU_LOG=1 打开临时日志。
+fn tracing() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("LISTDESK_MENU_LOG").is_some())
+}
+
+/// 把一行诊断信息追加到临时日志；未开启跟踪时立即返回。
+fn log(message: &str) {
+    use std::io::Write;
+    if !tracing() {
+        return;
+    }
+    let path = std::env::temp_dir().join("listdesk-menu.log");
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(file, "{message}");
+    }
+}
+
+/// 菜单窗口收到的、与首帧绘制有关的关键消息名。
+fn message_name(msg: u32) -> Option<&'static str> {
+    let cases = [
+        (0x000F, "WM_PAINT"),
+        (0x0014, "WM_ERASEBKGND"),
+        (0x0018, "WM_SHOWWINDOW"),
+        (0x0047, "WM_WINDOWPOSCHANGED"),
+        (0x0085, "WM_NCPAINT"),
+        (0x0113, "WM_TIMER"),
+        (0x0200, "WM_MOUSEMOVE"),
+        (0x0318, "WM_PRINTCLIENT"),
+    ];
+    cases
+        .iter()
+        .find(|(id, _)| *id == msg)
+        .map(|(_, name)| *name)
+}
 
 /// GDI+ 只需在进程内启动一次；仅用于绘制带抗锯齿圆角的悬停泡泡。
 fn ensure_gdiplus() {
@@ -340,6 +390,10 @@ pub fn begin(owner: isize) {
         unsafe { OpenThemeData(owner, MENU_CLASS.as_ptr()) }
     };
     // 原生弹窗项高不能用 SM_CYMENU（100% 下为 20，实际为 22），统一按实测值同比缩放。
+    log(&format!(
+        "begin dpi={dpi} theme={theme:#x} font={:#x}",
+        font as isize
+    ));
     SESSION.with(|slot| {
         *slot.borrow_mut() = Some(Session {
             dpi,
@@ -355,6 +409,17 @@ pub fn begin(owner: isize) {
 pub fn finish() {
     SESSION.with(|slot| {
         if let Some(session) = slot.borrow_mut().take() {
+            for layout in &session.menus {
+                if let Some(window) = layout.window {
+                    // SAFETY: 定时器由本模块在同一窗口上设置；窗口句柄来自本次会话。
+                    unsafe {
+                        windows_sys::Win32::UI::WindowsAndMessaging::KillTimer(
+                            window as HWND,
+                            COMPOSE_TIMER,
+                        );
+                    }
+                }
+            }
             if session.theme != 0 {
                 // SAFETY: 主题句柄由本会话打开且尚未关闭。
                 unsafe { CloseThemeData(session.theme) };
@@ -378,6 +443,8 @@ fn menu_layout<'a>(session: &'a mut Session, menu: isize) -> &'a mut MenuLayout 
         hot: None,
         wide: false,
         rounded: false,
+        size: None,
+        compose_rounds: 0,
         original: 0,
     });
     session.menus.last_mut().unwrap()
@@ -845,7 +912,7 @@ fn draw_submenu_arrow(dc: *mut c_void, row: &RECT, scale: f32) {
     }
 }
 
-/// 菜单窗口的子类过程：转发系统消息，并处理私有箭头补画消息。
+/// 菜单窗口的子类过程：转发系统消息，并处理私有合图消息。
 ///
 /// 系统在选中项上会把箭头画成高亮文字色（浅色悬停底色上几乎不可见），
 /// 造成悬停时箭头忽然变浅、移开后又恢复的闪烁；由 `draw` 在每次绘制后投递
@@ -856,9 +923,31 @@ unsafe extern "system" fn menu_window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if tracing() {
+        log(&format!("proc msg={msg:#06x} window={:#x}", window as isize));
+    }
     if msg == WM_MENU_REPAINT_ARROW {
-        paint_arrows(window);
+        // 窗口此刻可能还没定尺寸/还没显示，由定时器继续补几轮。
+        if !compose_window(window) {
+            schedule_compose(window);
+        }
         return 0;
+    }
+    if msg == windows_sys::Win32::UI::WindowsAndMessaging::WM_TIMER
+        && wparam == COMPOSE_TIMER
+    {
+        // SAFETY: 定时器由本模块在同一窗口上设置。
+        unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::KillTimer(window, COMPOSE_TIMER);
+        }
+        // 无论这一轮成功与否都继续补下一轮：系统的首帧绘制可能正好排在我们之后，
+        // 多补几轮幂等合图才能保证最终画面上一定有文字。
+        compose_window(window);
+        schedule_compose(window);
+        return 0;
+    }
+    if let Some(name) = message_name(msg) {
+        log(&format!("window {name} window={:#x}", window as isize));
     }
 
     let original = SESSION.with(|slot| {
@@ -874,17 +963,64 @@ unsafe extern "system" fn menu_window_proc(
     });
     if original == 0 {
         // SAFETY: 没有原过程时按默认窗口过程处理（正常不会发生）。
-        unsafe { DefWindowProcW(window, msg, wparam, lparam) }
-    } else {
-        // SAFETY: original 就是该窗口原本的窗口过程地址，类型与 WNDPROC 一致。
-        let previous: WNDPROC = unsafe { std::mem::transmute(original) };
-        // SAFETY: original 是本窗口原有过程，参数由系统按原样传入。
-        unsafe { CallWindowProcW(previous, window, msg, wparam, lparam) }
+        return unsafe { DefWindowProcW(window, msg, wparam, lparam) };
+    }
+    // SAFETY: original 就是该窗口原本的窗口过程地址，类型与 WNDPROC 一致。
+    let previous: WNDPROC = unsafe { std::mem::transmute(original) };
+    // SAFETY: original 是本窗口原有过程，参数由系统按原样传入。
+    let result = unsafe { CallWindowProcW(previous, window, msg, wparam, lparam) };
+    if msg == windows_sys::Win32::UI::WindowsAndMessaging::WM_PAINT {
+        // 系统自己画完这一帧后立刻补一次整窗合图：Win10 的主题菜单会在
+        // `WM_DRAWITEM` 之后再刷一遍底色，先画的内容会被盖掉，只有排在后面的才留得住。
+        log("window WM_PAINT composed after system paint");
+        compose_window(window);
+    }
+    result
+}
+
+/// 为该菜单窗口排一次延迟合图；最多补 `COMPOSE_MAX_ROUNDS` 轮。
+fn schedule_compose(window: HWND) {
+    let rounds = SESSION.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let Some(session) = slot.as_mut() else {
+            return None;
+        };
+        session
+            .menus
+            .iter_mut()
+            .find(|layout| layout.window == Some(window as isize))
+            .map(|layout| {
+                layout.compose_rounds += 1;
+                layout.compose_rounds
+            })
+    });
+    let Some(rounds) = rounds else {
+        return;
+    };
+    if rounds > COMPOSE_MAX_ROUNDS {
+        return;
+    }
+    // SAFETY: window 是本线程的菜单窗口，定时器随窗口销毁自动清除。
+    unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::SetTimer(
+            window,
+            COMPOSE_TIMER,
+            COMPOSE_DELAY_MS,
+            None,
+        );
     }
 }
 
-/// 在原过程绘制完成后，用菜单文字色重画当前菜单里所有子菜单项的箭头。
-fn paint_arrows(window: HWND) {
+/// 整窗合图：铺主题外壳、逐行绘制、补画子菜单箭头。
+///
+/// 必须在 `WM_DRAWITEM` 之外调用。菜单宿主在逐项绘制时会把 DC 裁剪到该项矩形
+/// （Win10 主题菜单即如此），在其中整窗绘制等于只画了当前一行，其余行只剩系统底色，
+/// 表现为“首次弹出没有文字”；而系统首帧自己的绘制也可能晚于 `WM_DRAWITEM`，
+/// 把先画的内容盖回去。因此这里在消息循环里、系统画完之后再做一次幂等合图。
+///
+/// 返回 false 表示窗口此刻还不能绘制（尚未显示或尺寸为 0），需要再排一轮。
+fn compose_window(window: HWND) -> bool {
+    let mut painted = false;
     SESSION.with(|slot| {
         let slot = slot.borrow();
         let Some(session) = slot.as_ref() else {
@@ -904,6 +1040,13 @@ fn paint_arrows(window: HWND) {
         }
         let width = window_rect.right - window_rect.left;
         let height = window_rect.bottom - window_rect.top;
+        if width <= 0 || height <= 0 {
+            return;
+        }
+        // SAFETY: 只查询窗口可见性。
+        if unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(window) } == 0 {
+            return;
+        }
         let scale = scale(session.dpi);
         // SAFETY: window 是菜单窗口；DC 只在本函数内获取与释放。
         unsafe {
@@ -934,7 +1077,9 @@ fn paint_arrows(window: HWND) {
             }
             ReleaseDC(window, dc);
         }
+        painted = true;
     });
+    painted
 }
 
 /// 整窗重绘菜单内容（背景、项、分隔线、勾选、文字）。
@@ -1053,39 +1198,13 @@ fn draw(item: &DRAWITEMSTRUCT) {
     // SAFETY: hDC 属于菜单窗口的客户区 DC，可反查其窗口。
     let window = unsafe { WindowFromDC(item.hDC) };
     if window.is_null() {
+        log(&format!(
+            "draw item={} hDC={:?} WindowFromDC=NULL",
+            item.itemData, item.hDC
+        ));
         return;
     }
     let window_isize = window as isize;
-    // 窗口句柄变化时重新绑定、装子类并重新申请圆角。
-    //
-    // 子菜单关闭后再次打开，Windows 会创建新的菜单窗口；若只记住第一次的句柄，
-    // 后续窗口既拿不到圆角，也收不到箭头补画消息，表现为「多开几次二级菜单就变直角」。
-    let (first, needs_rounding) = SESSION.with(|slot| {
-        let mut slot = slot.borrow_mut();
-        let Some(session) = slot.as_mut() else {
-            return (false, false);
-        };
-        let layout = menu_layout(session, menu);
-        let first = layout.window != Some(window_isize);
-        if first {
-            layout.window = Some(window_isize);
-            layout.rounded = false;
-            // SAFETY: 菜单窗口属于本线程；保存原过程后再换上子类过程，只做绘制补正。
-            unsafe {
-                layout.original = SetWindowLongPtrW(
-                    window,
-                    GWLP_WNDPROC,
-                    menu_window_proc as *const () as isize,
-                );
-            }
-        }
-        let needs_rounding = !layout.rounded;
-        if needs_rounding {
-            layout.rounded = true;
-        }
-        // 新窗口的第一次绘制要整窗重绘，否则只有当前行有内容。
-        (first, needs_rounding)
-    });
     let mut window_rect = RECT::default();
     // SAFETY: window 有效。
     unsafe {
@@ -1095,6 +1214,54 @@ fn draw(item: &DRAWITEMSTRUCT) {
     }
     let width = window_rect.right - window_rect.left;
     let height = window_rect.bottom - window_rect.top;
+    // 窗口句柄变化时重新绑定、装子类并重新申请圆角。
+    //
+    // 子菜单关闭后再次打开，Windows 会创建新的菜单窗口；若只记住第一次的句柄，
+    // 后续窗口既拿不到圆角，也收不到箭头补画消息，表现为「多开几次二级菜单就变直角」。
+    let (bound, size_changed, needs_rounding) = SESSION.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let Some(session) = slot.as_mut() else {
+            return (false, false, false);
+        };
+        let layout = menu_layout(session, menu);
+        let bound = layout.window != Some(window_isize);
+        if bound {
+            layout.window = Some(window_isize);
+            layout.rounded = false;
+            layout.size = None;
+            layout.compose_rounds = 0;
+            // SAFETY: 菜单窗口属于本线程；保存原过程后再换上子类过程，只做绘制补正。
+            unsafe {
+                layout.original = SetWindowLongPtrW(
+                    window,
+                    GWLP_WNDPROC,
+                    menu_window_proc as *const () as isize,
+                );
+            }
+        }
+        // 尺寸变了说明上一次绘制用的是还没定下来的窗口大小，需要重新整窗合图。
+        let size_changed = layout.size != Some((width, height));
+        layout.size = Some((width, height));
+        let needs_rounding = !layout.rounded;
+        if needs_rounding {
+            layout.rounded = true;
+        }
+        (bound, size_changed, needs_rounding)
+    });
+    log(&format!(
+        "draw item={} hwnd={window_isize:#x} window=({},{},{},{}) {width}x{height} item_rect=({},{},{},{}) bound={bound} resized={size_changed} visible={}",
+        item.itemData,
+        window_rect.left,
+        window_rect.top,
+        window_rect.right,
+        window_rect.bottom,
+        item.rcItem.left,
+        item.rcItem.top,
+        item.rcItem.right,
+        item.rcItem.bottom,
+        // SAFETY: window 是刚反查到的有效窗口。
+        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(window) },
+    ));
     if needs_rounding {
         apply_native_rounding(window, width, height);
     }
@@ -1107,11 +1274,9 @@ fn draw(item: &DRAWITEMSTRUCT) {
         let session = slot.borrow();
         if let Some(session) = session.as_ref() {
             if let Some(layout) = session.menus.iter().find(|layout| layout.menu == menu) {
-                if first {
-                    render(session, layout, dc, width, height);
-                } else {
-                    render_item(session, layout, dc, width, item.itemData);
-                }
+                // 只画当前行：宿主在这个回调里通常已把 DC 裁剪到该项矩形，
+                // 整窗绘制会被裁掉（Win10 主题菜单），必须留到 `compose_window` 里做。
+                render_item(session, layout, dc, width, item.itemData);
             }
         }
     });
@@ -1123,6 +1288,11 @@ fn draw(item: &DRAWITEMSTRUCT) {
     // 系统在 WM_DRAWITEM 返回后可能用高亮色补画箭头，这里把补画排到本轮绘制之后。
     unsafe {
         PostMessageW(window, WM_MENU_REPAINT_ARROW, 0, 0);
+    }
+    // 窗口刚绑定或尺寸刚变时，首帧很可能还没画完（Win10 尤其明显），
+    // 再排几轮延迟合图作为兜底，确保文字一定能落到最终画面上。
+    if bound || size_changed {
+        schedule_compose(window);
     }
 }
 
