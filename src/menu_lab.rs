@@ -135,7 +135,7 @@ pub fn run() {
     }
 }
 
-/// 与托盘菜单同构：6 项 + 1 条分隔线，便于对比首帧与悬停后的像素。
+/// 与桌面空白菜单同构：含分隔线与子菜单，便于对比首帧与悬停后的像素。
 fn show_menu(hwnd: HWND) {
     // SAFETY: menu 由本函数创建并在返回前销毁。
     let menu = unsafe { CreatePopupMenu() };
@@ -150,6 +150,16 @@ fn show_menu(hwnd: HWND) {
     crate::menu_owner::add_separator(raw);
     crate::menu_owner::add_item(raw, CMD_OPEN, "剪切", false, false);
     crate::menu_owner::add_item(raw, CMD_OPEN, "复制", false, false);
+    // 子菜单：真实桌面空白菜单带「新建 / 排序方式 / 图标大小」三个子菜单。
+    // SAFETY: 子菜单句柄有效；父菜单销毁时一并销毁。
+    let sub = unsafe { CreatePopupMenu() };
+    if !sub.is_null() {
+        let sub_raw = sub as isize;
+        crate::menu_owner::add_item(sub_raw, CMD_OPEN, "名称", false, false);
+        crate::menu_owner::add_item(sub_raw, CMD_OPEN, "大小", false, false);
+        crate::menu_owner::add_item(sub_raw, CMD_OPEN, "类型", false, false);
+        crate::menu_owner::add_popup(raw, sub_raw, "排序方式");
+    }
     crate::menu_owner::add_item(raw, CMD_OPEN, "属性", false, false);
     // SAFETY: menu 有效；TPM_RETURNCMD 让返回值直接是命令号。
     unsafe {

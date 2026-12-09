@@ -1114,7 +1114,10 @@ unsafe extern "system" fn menu_window_proc(
         // 系统自己画完这一帧后立刻补一次整窗合图：Win10 的主题菜单会在
         // `WM_DRAWITEM` 之后再刷一遍底色，先画的内容会被盖掉，只有排在后面的才留得住。
         log("window WM_PAINT composed after system paint");
-        compose_window(window);
+        // 窗口此刻可能还没显示（首帧绘制早于 ShowWindow），失败时排一轮延迟合图补上。
+        if !compose_window(window) {
+            schedule_compose(window);
+        }
     }
     if msg == windows_sys::Win32::UI::WindowsAndMessaging::WM_NCDESTROY {
         // 窗口销毁后清掉绑定，避免后续菜单复用一个已经失效的句柄。
@@ -1348,7 +1351,12 @@ fn apply_native_rounding(window: HWND, width: i32, height: i32) {
         let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, diameter, diameter);
         let mut ok = 0;
         if !region.is_null() {
-            ok = SetWindowRgn(window, region, 1);
+            // 第三个参数必须为 0：设成 1 会让系统把整窗标记为无效并重画一次，
+            // 而经典菜单会在这次重画的 `WM_NCPAINT` 里画回 1px 立体边框、把右侧与
+            // 底部内边距刷成 COLOR_MENU。这步排在本模块整窗合图之后，于是菜单
+            // 右侧/底部会留下一条原生边框，直到下一次合图才消失（表现为“菜单
+            // 区域还是原生样式，鼠标移进去才变”）。合图本来就整窗重画，不需要系统再补。
+            ok = SetWindowRgn(window, region, 0);
             if ok == 0 {
                 DeleteObject(region as *mut _);
             }
