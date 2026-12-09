@@ -208,13 +208,21 @@ struct FindWorkerCtx {
     found: HWND,
 }
 
-/// Explorer 桌面宿主：优先 Progman，其次带 SHELLDLL_DefView 的 WorkerW。
+/// Explorer 桌面图标宿主：SHELLDLL_DefView 实际所在的窗口。
+/// Windows 10 壁纸轮播或 Explorer 重启后，图标视图会挂到 Progman 上方的 WorkerW 里；
+/// 只固定用 Progman 会把覆盖层插到图标窗口下面，出现「已提示启动、看到的仍是原生桌面」。
 fn desktop_host() -> HWND {
-    let progman = "Progman\0".encode_utf16().collect::<Vec<_>>();
+    let progman_class = "Progman\0".encode_utf16().collect::<Vec<_>>();
+    let view_class = "SHELLDLL_DefView\0".encode_utf16().collect::<Vec<_>>();
     // SAFETY: 类名以 NUL 结尾，FindWindowW 只在调用期间读取。
-    let host = unsafe { FindWindowW(progman.as_ptr(), ptr::null()) };
-    if !host.is_null() {
-        return host;
+    let progman = unsafe { FindWindowW(progman_class.as_ptr(), ptr::null()) };
+    if !progman.is_null() {
+        // SAFETY: 类名以 NUL 结尾，FindWindowExW 只在调用期间读取。
+        let view =
+            unsafe { FindWindowExW(progman, ptr::null_mut(), view_class.as_ptr(), ptr::null()) };
+        if !view.is_null() {
+            return progman;
+        }
     }
     let mut ctx = FindWorkerCtx {
         found: ptr::null_mut(),
@@ -226,7 +234,11 @@ fn desktop_host() -> HWND {
             &mut ctx as *mut FindWorkerCtx as LPARAM,
         );
     }
-    ctx.found
+    if !ctx.found.is_null() {
+        return ctx.found;
+    }
+    // 没有找到图标视图时退回 Progman，保证覆盖层仍在桌面区域而不是压到普通窗口上面。
+    progman
 }
 
 unsafe extern "system" fn enum_find_worker(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -255,6 +267,54 @@ fn eq_ascii(units: &[u16], text: &str) -> bool {
 /// 覆盖窗口是否已就位；启动提示据此判断桌面是否已切换为列表视图。
 pub fn is_ready() -> bool {
     READY.load(Ordering::Acquire)
+}
+
+struct AboveCtx {
+    target: HWND,
+    host: HWND,
+    reached: bool,
+}
+
+/// 桌面是否真正被接管：覆盖窗口在 z-order 里排在图标宿主之上。
+/// 仅看 `IsWindowVisible` 会把「窗口可见但被原生桌面挡住」误判为接管成功。
+fn desktop_takeover(hwnd: HWND) -> bool {
+    let host = desktop_host();
+    if host.is_null() {
+        // 找不到桌面宿主时退化为可见性判断。
+        // SAFETY: hwnd 是本进程有效窗口，只查询可见状态。
+        return unsafe { IsWindowVisible(hwnd) } != 0;
+    }
+    above_in_zorder(hwnd, host)
+}
+
+/// EnumWindows 按 z-order 从上到下遍历顶层窗口；先遇到 target 说明它在 host 之上。
+fn above_in_zorder(target: HWND, host: HWND) -> bool {
+    let mut ctx = AboveCtx {
+        target,
+        host,
+        reached: false,
+    };
+    // SAFETY: 回调只在本次调用期间借用 ctx。
+    unsafe {
+        EnumWindows(
+            Some(enum_check_above),
+            &mut ctx as *mut AboveCtx as LPARAM,
+        );
+    }
+    ctx.reached
+}
+
+unsafe extern "system" fn enum_check_above(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    // SAFETY: lParam 是调用方在栈上传入的上下文指针，回调期间有效。
+    let ctx = unsafe { &mut *(lparam as *mut AboveCtx) };
+    if hwnd == ctx.target {
+        ctx.reached = true;
+        return 0;
+    }
+    if hwnd == ctx.host {
+        return 0;
+    }
+    1
 }
 
 /// 桌面宿主上方紧邻的窗口。把覆盖窗口插到它后面，结果就是「桌面之上、普通窗口之下」；
@@ -382,10 +442,8 @@ pub fn attach_and_watch(stop: Arc<AtomicBool>) {
         return;
     }
     reinsert(hwnd);
-    // SAFETY: hwnd 是本进程有效窗口，只查询可见状态。
-    if unsafe { IsWindowVisible(hwnd) } != 0 {
-        READY.store(true, Ordering::Release);
-    }
+    // 用真实 z-order 判定接管结果，避免「窗口可见但被原生桌面挡住」时误报就绪。
+    READY.store(desktop_takeover(hwnd), Ordering::Release);
 
     // SAFETY: 回调无捕获、只置原子位；OUTOFCONTEXT 回调发生在注册线程的消息队列。
     let hook = unsafe {
@@ -415,6 +473,8 @@ pub fn attach_and_watch(stop: Arc<AtomicBool>) {
     let debounce = Duration::from_millis(40);
     let mut pending = false;
     let mut since = std::time::Instant::now();
+    // 每秒健康检查：Explorer 重启或层级被其他程序打乱后重新插入并刷新就绪状态。
+    let mut checked = std::time::Instant::now();
     while !stop.load(Ordering::Acquire) {
         if NEEDS_REINSERT.swap(false, Ordering::AcqRel) {
             pending = true;
@@ -422,7 +482,13 @@ pub fn attach_and_watch(stop: Arc<AtomicBool>) {
         }
         if pending && since.elapsed() >= debounce {
             reinsert(hwnd);
+            READY.store(desktop_takeover(hwnd), Ordering::Release);
             pending = false;
+        }
+        if checked.elapsed() >= Duration::from_secs(1) {
+            reinsert(hwnd);
+            READY.store(desktop_takeover(hwnd), Ordering::Release);
+            checked = std::time::Instant::now();
         }
         // SAFETY: MSG 由系统填充，DispatchMessage 用同一条消息。
         let mut msg: MSG = unsafe { std::mem::zeroed() };

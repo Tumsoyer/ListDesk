@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::thread;
 
 use cpui::Waker;
+use windows_sys::core::GUID;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, CLEARTYPE_QUALITY, CreateFontW, CreateRoundRectRgn, CreateSolidBrush,
@@ -21,7 +22,8 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
 use windows_sys::Win32::UI::Shell::{
-    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
+    NIF_GUID, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+    Shell_NotifyIconW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
@@ -56,6 +58,9 @@ const CMD_QUIT: usize = 2;
 const CMD_WRITE: usize = 3;
 const CMD_HIDDEN: usize = 4;
 const TRAY_ID: u32 = 1;
+/// 托盘图标的固定身份。Windows 10 的系统托盘设置按图标身份记录开关，
+/// 不提供 GUID 时每次启动都会被当成新图标，设置页因此出现多条同名条目且默认隐藏。
+const TRAY_GUID: GUID = GUID::from_u128(0x3f2c1a54_9b7e_4c61_9d2a_5e8f7b0c4d31);
 
 static WAKER: OnceLock<Waker> = OnceLock::new();
 static QUIT: OnceLock<Arc<AtomicBool>> = OnceLock::new();
@@ -91,11 +96,27 @@ pub fn start(
 /// 结束托盘线程并移除图标；只在本次进程退出时调用。
 pub fn shutdown() {
     let hwnd = TRAY_HWND.swap(0, Ordering::AcqRel);
-    if hwnd != 0 {
-        // SAFETY: hwnd 是本进程的托盘消息窗口；只投递关闭消息，不等待。
-        unsafe {
-            PostMessageW(hwnd as HWND, WM_CLOSE, 0, 0);
-        }
+    if hwnd == 0 {
+        return;
+    }
+    // 进程退出时线程可能来不及清理，这里先用固定身份同步移除图标，避免托盘残留。
+    let data = tray_identity(hwnd as HWND);
+    // SAFETY: 图标身份固定，移除只读取 data。
+    unsafe {
+        Shell_NotifyIconW(NIM_DELETE, &data);
+        PostMessageW(hwnd as HWND, WM_CLOSE, 0, 0);
+    }
+}
+
+/// 托盘图标的最小身份数据；添加与移除必须使用同一个 GUID。
+fn tray_identity(hwnd: HWND) -> NOTIFYICONDATAW {
+    NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_ID,
+        uFlags: NIF_GUID,
+        guidItem: TRAY_GUID,
+        ..NOTIFYICONDATAW::default()
     }
 }
 
@@ -372,15 +393,10 @@ fn run() {
     // SAFETY: IDI_APPLICATION 是系统自带图标；空实例表示共享资源。
     let icon = unsafe { LoadIconW(ptr::null_mut(), IDI_APPLICATION) };
     let tip = wide("cpui-desktop 桌面");
-    let mut data = NOTIFYICONDATAW {
-        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-        hWnd: hwnd,
-        uID: TRAY_ID,
-        uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
-        uCallbackMessage: TRAY_CALLBACK,
-        hIcon: icon,
-        ..NOTIFYICONDATAW::default()
-    };
+    let mut data = tray_identity(hwnd);
+    data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_GUID;
+    data.uCallbackMessage = TRAY_CALLBACK;
+    data.hIcon = icon;
     for (slot, unit) in data.szTip.iter_mut().zip(tip.iter()) {
         *slot = *unit;
     }
@@ -434,9 +450,15 @@ unsafe extern "system" fn tray_wndproc(
             return result;
         }
     }
-    // 另一个副本启动时通过这个跨进程消息请求提示。
+    // 另一个副本启动时通过这个跨进程消息请求提示，并顺手修复一次桌面层级。
     if umsg == running_message() {
-        show_toast("cpui-desktop", "已在运行，桌面由已启动的实例接管。");
+        if let Some(flag) = REPAIR.get() {
+            flag.store(true, Ordering::Release);
+        }
+        if let Some(waker) = WAKER.get() {
+            waker.wake();
+        }
+        show_toast("cpui-desktop", "已在运行，桌面由正在运行的实例接管。");
         return 0;
     }
     match umsg {
