@@ -36,7 +36,9 @@ use windows_sys::Win32::UI::Controls::{
     MENU_POPUPSEPARATOR, MENU_POPUPSUBMENU, MPI_DISABLED, MPI_NORMAL, MSM_DISABLED,
     MSM_NORMAL, ODA_SELECT, ODS_SELECTED, ODT_MENU, TS_TRUE, DRAWITEMSTRUCT, MEASUREITEMSTRUCT,
 };
-use windows_sys::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
+use windows_sys::Win32::UI::HiDpi::{
+    GetDpiForSystem, GetDpiForWindow, SystemParametersInfoForDpi,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetMenuItemCount, GetWindowRect, InsertMenuItemW, SystemParametersInfoW, HMENU,
     MENUITEMINFOW, MFS_CHECKED, MFS_DISABLED, MFS_GRAYED, MFT_OWNERDRAW, MFT_SEPARATOR, MIIM_DATA,
@@ -104,6 +106,8 @@ struct MenuLayout {
 /// 当前线程的菜单会话。
 struct Session {
     dpi: u32,
+    /// 当前 DPI 下原生菜单项高度（按 100% DPI 实测值同比缩放）。
+    item_height: i32,
     theme: HTHEME,
     font: HFONT,
     entries: Vec<Entry>,
@@ -124,6 +128,16 @@ fn scale(dpi: u32) -> f32 {
 
 fn px(scale: f32, value: f32) -> i32 {
     (value * scale).round() as i32
+}
+
+/// 原生菜单项高度：100% DPI 实测 22px，其余缩放按同一比例换算。
+fn native_item_height(dpi: u32) -> i32 {
+    px(scale(dpi), NATIVE_ITEM_HEIGHT)
+}
+
+/// 自绘行高：原生项高 + 6px（其余 DPI 同比缩放）。
+fn item_row_height(dpi: u32) -> i32 {
+    native_item_height(dpi) + px(scale(dpi), EXTRA_ITEM_HEIGHT)
 }
 
 static GDIPLUS: Once = Once::new();
@@ -221,15 +235,28 @@ pub fn begin(owner: isize) {
     };
     let mut metrics = NONCLIENTMETRICSW::default();
     metrics.cbSize = size_of::<NONCLIENTMETRICSW>() as u32;
+    // 菜单字体必须按窗口所在显示器的 DPI 取；混合 DPI 多屏时系统 DPI 的字体尺寸会不对。
     // SAFETY: metrics 已填好 cbSize，函数只读取字体写入该结构。
-    let ok = unsafe {
-        SystemParametersInfoW(
+    let mut ok = unsafe {
+        SystemParametersInfoForDpi(
             SPI_GETNONCLIENTMETRICS,
             metrics.cbSize,
             &mut metrics as *mut _ as *mut c_void,
             0,
+            dpi,
         )
     };
+    if ok == 0 {
+        // SAFETY: 同上，回退到系统 DPI 的度量。
+        ok = unsafe {
+            SystemParametersInfoW(
+                SPI_GETNONCLIENTMETRICS,
+                metrics.cbSize,
+                &mut metrics as *mut _ as *mut c_void,
+                0,
+            )
+        };
+    }
     let font = if ok != 0 {
         // SAFETY: metrics 只在本调用内使用，返回的字体句柄由会话释放。
         unsafe { CreateFontIndirectW(&metrics.lfMenuFont) }
@@ -242,9 +269,12 @@ pub fn begin(owner: isize) {
         // SAFETY: 类名以 NUL 结尾；主题句柄只在本菜单会话内使用。
         unsafe { OpenThemeData(owner, MENU_CLASS.as_ptr()) }
     };
+    // 原生弹窗项高不能用 SM_CYMENU（100% 下为 20，实际为 22），统一按实测值同比缩放。
+    let item_height = native_item_height(dpi);
     SESSION.with(|slot| {
         *slot.borrow_mut() = Some(Session {
             dpi,
+            item_height,
             theme,
             font,
             entries: Vec::new(),
@@ -296,7 +326,7 @@ fn push_entry(
     let height = if separator {
         px(scale, SEPARATOR_HEIGHT)
     } else {
-        px(scale, NATIVE_ITEM_HEIGHT) + px(scale, EXTRA_ITEM_HEIGHT)
+        item_row_height(session.dpi)
     };
     session.entries.push(Entry {
         text: text.encode_utf16().collect(),
@@ -427,9 +457,8 @@ fn measure(item: &mut MEASUREITEMSTRUCT) {
                         .any(|id| session.entries.get(id.saturating_sub(1)).is_some_and(|entry| entry.separator))
                 })
                 .map_or(CLASSIC_WIDTH_EXTRA_PLAIN, |_| CLASSIC_WIDTH_EXTRA_SEPARATOR);
-            text_width(session.font, &entry.text)
-                + px(scale, NATIVE_WIDTH_EXTRA)
-                - px(scale, extra)
+            // 一次性对差值取整，避免 125%/150% 等缩放下两次取整产生 ±1px 漂移。
+            text_width(session.font, &entry.text) + px(scale, NATIVE_WIDTH_EXTRA - extra)
         };
         Some((width, entry.height))
     });
@@ -544,12 +573,12 @@ fn render(session: &Session, layout: &MenuLayout, dc: *mut c_void, width: i32, h
             right,
             bottom: top + entry.height,
         };
-        // 项内内容按原生 22px 行高排版，多出来的 6px 留在行底部，保持文字基线不动。
+        // 项内内容按原生行高排版，多出来的 6px 留在行底部，保持文字基线不动。
         let content = RECT {
             left,
             top,
             right,
-            bottom: top + px(scale, NATIVE_ITEM_HEIGHT),
+            bottom: top + session.item_height,
         };
         if entry.separator {
             // 主题分隔线固定画在矩形顶部 +2px，并在矩形横向范围内铺满；
@@ -704,6 +733,65 @@ fn draw(item: &DRAWITEMSTRUCT) {
     // SAFETY: dc 由 GetDCEx 获取。
     unsafe {
         ReleaseDC(window, dc);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn menu_metrics_scale_with_dpi() {
+        // (dpi, 原生项高, 自绘行高, 分隔线高, 原生宽度附加)
+        let cases = [
+            (96, 22, 28, 9, 98),
+            (120, 28, 36, 11, 123),
+            (144, 33, 42, 14, 147),
+            (168, 39, 50, 16, 172),
+            (192, 44, 56, 18, 196),
+            (240, 55, 70, 23, 245),
+        ];
+        for (dpi, native, row, separator, width_extra) in cases {
+            assert_eq!(native_item_height(dpi), native, "dpi {dpi} 原生项高");
+            assert_eq!(item_row_height(dpi), row, "dpi {dpi} 行高");
+            assert_eq!(
+                px(scale(dpi), SEPARATOR_HEIGHT),
+                separator,
+                "dpi {dpi} 分隔线高"
+            );
+            assert_eq!(
+                px(scale(dpi), NATIVE_WIDTH_EXTRA),
+                width_extra,
+                "dpi {dpi} 宽度附加"
+            );
+        }
+        // 100% 下行高严格是原生 +6px。
+        assert_eq!(item_row_height(96) - native_item_height(96), 6);
+    }
+
+    #[test]
+    fn width_compensation_rounds_once() {
+        // 宽度差值只取整一次，避免 125% / 175% 等缩放下两次取整产生 ±1px 漂移。
+        assert_eq!(px(1.25, NATIVE_WIDTH_EXTRA - CLASSIC_WIDTH_EXTRA_SEPARATOR), 68);
+        assert_eq!(px(1.25, NATIVE_WIDTH_EXTRA - CLASSIC_WIDTH_EXTRA_PLAIN), 98);
+        assert_eq!(px(1.5, NATIVE_WIDTH_EXTRA - CLASSIC_WIDTH_EXTRA_SEPARATOR), 81);
+        assert_eq!(px(1.5, NATIVE_WIDTH_EXTRA - CLASSIC_WIDTH_EXTRA_PLAIN), 117);
+        assert_eq!(px(1.75, NATIVE_WIDTH_EXTRA - CLASSIC_WIDTH_EXTRA_SEPARATOR), 95);
+        assert_eq!(px(1.75, NATIVE_WIDTH_EXTRA - CLASSIC_WIDTH_EXTRA_PLAIN), 137);
+        assert_eq!(px(2.0, NATIVE_WIDTH_EXTRA - CLASSIC_WIDTH_EXTRA_SEPARATOR), 108);
+        assert_eq!(px(2.0, NATIVE_WIDTH_EXTRA - CLASSIC_WIDTH_EXTRA_PLAIN), 156);
+    }
+
+    #[test]
+    fn dpi_scale_fallback_is_linear() {
+        // 未知 DPI 时按 96 的倍数缩放，测试值本身保持线性。
+        assert_eq!(scale(96), 1.0);
+        assert_eq!(scale(120), 1.25);
+        assert_eq!(scale(144), 1.5);
+        assert_eq!(scale(168), 1.75);
+        assert_eq!(scale(192), 2.0);
+        assert_eq!(scale(240), 2.5);
+        assert_eq!(scale(0), 1.0);
     }
 }
 
