@@ -25,13 +25,14 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, FindWindowExW, GetClientRect, GetCursorPos, GetMessageW, HWND_MESSAGE,
-    IDI_APPLICATION, LoadIconW, MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG, PostMessageW,
-    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SPI_GETWORKAREA, SW_SHOWNOACTIVATE,
-    SetForegroundWindow, SetTimer, ShowWindow, SystemParametersInfoW, TPM_NONOTIFY, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY,
-    WM_ERASEBKGND, WM_LBUTTONUP, WM_NULL, WM_PAINT, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    DispatchMessageW, FindWindowExW, GetClientRect, GetCursorPos, GetMessageW, HTTRANSPARENT,
+    HWND_MESSAGE, IDC_ARROW, IDI_APPLICATION, LoadCursorW, LoadIconW, MF_CHECKED, MF_SEPARATOR,
+    MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
+    SPI_GETWORKAREA, SW_SHOWNOACTIVATE, SetForegroundWindow, SetTimer, ShowWindow,
+    SystemParametersInfoW, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
+    TranslateMessage, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONUP,
+    WM_NCHITTEST, WM_NULL, WM_PAINT, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 /// 排查托盘时可用 CPUIDESKTOP_TRAY_LOG=1 打开临时日志。
@@ -150,6 +151,8 @@ fn show_toast_window() {
         let class = WNDCLASSW {
             lpfnWndProc: Some(toast_wndproc),
             hInstance: instance,
+            // 显式给出箭头光标，避免沿用启动程序时残留的“工作中”光标。
+            hCursor: LoadCursorW(ptr::null_mut(), IDC_ARROW),
             lpszClassName: class_name.as_ptr(),
             ..WNDCLASSW::default()
         };
@@ -211,6 +214,7 @@ unsafe extern "system" fn toast_wndproc(
             0
         }
         WM_ERASEBKGND => 1,
+        WM_NCHITTEST => HTTRANSPARENT as LRESULT,
         WM_TIMER => {
             // SAFETY: hwnd 是本线程的气泡窗口。
             unsafe {
