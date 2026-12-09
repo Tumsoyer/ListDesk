@@ -1058,6 +1058,16 @@ unsafe extern "system" fn menu_window_proc(
             return 0;
         }
     }
+    if msg == windows_sys::Win32::UI::WindowsAndMessaging::WM_PRINT && wparam != 0 {
+        // 宿主首帧把整个窗口打印进自己的缓冲（PRF_NONCLIENT|PRF_CLIENT），再整块拷回
+        // 窗口。原过程在这一步先用原生颜色画客户区外的 3px 立体边框，随后拷上屏幕的
+        // 缓冲就带着这圈边框（Win10 实测客户端 373x423、窗口 379x429），直到鼠标划进
+        // 菜单触发下一轮合图才被盖掉。直接整窗画成菜单主题并跳过原过程，缓冲从第一帧
+        // 起就是最终样式。
+        if paint_into(window, wparam as *mut c_void) {
+            return 0;
+        }
+    }
     if msg == windows_sys::Win32::UI::WindowsAndMessaging::WM_PRINTCLIENT && wparam != 0 {
         // 菜单宿主用自己的缓冲画首帧：它把缓冲 DC 交给菜单窗口的 WM_PRINTCLIENT，
         // 画完再整块拷到窗口上。这一步排在本模块合图之后，就会把原生底色与边框

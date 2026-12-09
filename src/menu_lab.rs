@@ -20,10 +20,10 @@ use windows_sys::Win32::UI::HiDpi::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW, GetMessageW,
-    KillTimer, PostQuitMessage, RegisterClassW, SetForegroundWindow, SetTimer, ShowWindow,
-    TrackPopupMenu, TranslateMessage, MSG, SW_SHOWNOACTIVATE, TPM_NONOTIFY, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, WM_DRAWITEM, WM_ERASEBKGND, WM_MEASUREITEM, WM_PAINT, WM_TIMER, WNDCLASSW,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    KillTimer, PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow, SetTimer,
+    ShowWindow, TrackPopupMenu, TranslateMessage, MSG, SW_SHOWNOACTIVATE, TPM_NONOTIFY,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_DRAWITEM, WM_ERASEBKGND, WM_MEASUREITEM, WM_PAINT, WM_TIMER,
+    WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 
 /// 菜单左上角的屏幕坐标；抓帧脚本按这个位置裁剪。
@@ -31,6 +31,8 @@ pub const MENU_X: i32 = 420;
 pub const MENU_Y: i32 = 300;
 
 const CMD_OPEN: usize = 0x9001;
+/// 托盘形态实验台用的私有消息：在窗口过程里弹出菜单。
+const LAB_TRAY_MENU: u32 = 0x8000 + 0x2A;
 /// 宿主窗口尺寸：只铺一块区域，减少调试时对屏幕的干扰。
 const COVER_WIDTH: i32 = 1000;
 const COVER_HEIGHT: i32 = 700;
@@ -105,10 +107,21 @@ pub fn run() {
             ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         }
     }
+    if mode.starts_with("tray") {
+        // 与托盘一致：隐藏的零尺寸宿主，先抢前台，再在窗口过程里弹出菜单（托盘回调就是
+        // 这样触发的），用来验证“点击菜单项还能不能拿回命令号”。
+        // SAFETY: hwnd 由本线程创建；消息只投递到本线程。
+        unsafe {
+            SetForegroundWindow(hwnd);
+            PostMessageW(hwnd, LAB_TRAY_MENU, 0, 0);
+        }
+    }
     // 给外部脚本留出启动时间，再弹出菜单。
     // SAFETY: hwnd 由本线程创建，定时器回调只会投递到本线程。
-    unsafe {
-        SetTimer(hwnd, 1, 1200, None);
+    if !mode.starts_with("tray") {
+        unsafe {
+            SetTimer(hwnd, 1, 1200, None);
+        }
     }
     // SAFETY: MSG 由系统填充；循环只处理本线程消息。
     let mut msg: MSG = unsafe { std::mem::zeroed() };
@@ -171,7 +184,7 @@ fn show_menu(hwnd: HWND) {
     }
     crate::menu_owner::add_item(raw, CMD_OPEN, "属性", false, false);
     // SAFETY: menu 有效；TPM_RETURNCMD 让返回值直接是命令号。
-    unsafe {
+    let command = unsafe {
         TrackPopupMenu(
             menu,
             TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
@@ -180,7 +193,11 @@ fn show_menu(hwnd: HWND) {
             0,
             hwnd,
             ptr::null(),
-        );
+        )
+    };
+    eprintln!("menu lab: command={command:#x}");
+    // SAFETY: menu 由本函数创建，使用完毕销毁。
+    unsafe {
         DestroyMenu(menu);
     }
     crate::menu_owner::finish();
@@ -192,6 +209,14 @@ unsafe extern "system" fn lab_wndproc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if umsg == LAB_TRAY_MENU {
+        show_menu(hwnd);
+        // SAFETY: 让消息循环退出。
+        unsafe {
+            PostQuitMessage(0);
+        }
+        return 0;
+    }
     if umsg == WM_MEASUREITEM || umsg == WM_DRAWITEM {
         if let Some(result) = crate::menu_owner::handle_message(umsg, lparam) {
             return result;
