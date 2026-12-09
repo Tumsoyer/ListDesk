@@ -31,6 +31,7 @@ pub enum Action {
     Cut,
     Delete,
     Refresh,
+    Paste,
     Quit,
     NewFolder,
     NewDocument(NewDoc),
@@ -43,6 +44,7 @@ pub enum Action {
 
 const CMD_QUIT: usize = 0x8001;
 const CMD_REFRESH: usize = 0x8002;
+const CMD_PASTE: usize = 0x8004;
 const CMD_OPEN: usize = 0x8003;
 const CMD_ITEM_LOCATION: usize = 0x8010;
 const CMD_ITEM_RUNAS: usize = 0x8011;
@@ -190,6 +192,8 @@ fn show_background_menu(
     let Some(menu) = menu else {
         return Action::None;
     };
+    // 只有可写且有文件剪贴板时才显示「粘贴」，与快捷键 Ctrl+V 的可用条件一致。
+    let can_paste = writable && clipboard::files().is_some();
     // SAFETY: 菜单句柄有效，文案是静态 UTF-16。
     unsafe {
         if can_undo {
@@ -210,6 +214,9 @@ fn show_background_menu(
         let _ = AppendMenuW(menu, MF_STRING, CMD_PERSONALIZE, w!("个性化"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, MF_STRING, CMD_REFRESH, w!("刷新"));
+        if can_paste {
+            let _ = AppendMenuW(menu, MF_STRING, CMD_PASTE, w!("粘贴"));
+        }
         append_sort_menu(menu, sort, descending);
         append_size_menu(menu, icon_size);
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
@@ -242,6 +249,7 @@ fn show_background_menu(
             Action::None
         }
         CMD_REFRESH => Action::Refresh,
+        CMD_PASTE => Action::Paste,
         CMD_QUIT => Action::Quit,
         CMD_SIZE_SMALL => Action::SetIconSize(IconSize::Small),
         CMD_SIZE_MEDIUM => Action::SetIconSize(IconSize::Medium),
