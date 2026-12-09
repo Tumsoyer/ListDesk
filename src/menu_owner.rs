@@ -43,12 +43,13 @@ use windows_sys::Win32::UI::Controls::{
 use windows_sys::Win32::UI::HiDpi::{
     GetDpiForSystem, GetDpiForWindow, SystemParametersInfoForDpi,
 };
+use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, DefWindowProcW, GetMenuItemCount, GetWindowRect, InsertMenuItemW,
-    SetWindowLongPtrW, SystemParametersInfoW, GWLP_WNDPROC, HMENU, MENUITEMINFOW,
-    MFS_CHECKED, MFS_DISABLED, MFS_GRAYED, MFT_OWNERDRAW, MFT_SEPARATOR, MIIM_DATA, MIIM_FTYPE,
-    MIIM_ID, MIIM_STATE, MIIM_SUBMENU, NONCLIENTMETRICSW, PostMessageW, SPI_GETNONCLIENTMETRICS,
-    WNDPROC,
+    CallWindowProcW, DefWindowProcW, EnumThreadWindows, GetClassNameW, GetMenuItemCount,
+    GetWindowRect, InsertMenuItemW, SetWindowLongPtrW, SystemParametersInfoW, GWLP_WNDPROC, HMENU,
+    MENUITEMINFOW, MFS_CHECKED, MFS_DISABLED, MFS_GRAYED, MFT_OWNERDRAW, MFT_SEPARATOR, MIIM_DATA,
+    MIIM_FTYPE, MIIM_ID, MIIM_STATE, MIIM_SUBMENU, NONCLIENTMETRICSW, PostMessageW,
+    SPI_GETNONCLIENTMETRICS, WNDPROC,
 };
 
 /// 原生菜单项高度（100% DPI 实测）。
@@ -79,8 +80,9 @@ const CHECK_CENTER: f32 = 15.5;
 const HOVER_INSET: f32 = 5.0;
 /// 原生悬停泡泡的圆角半径（100% DPI 实测）。
 const HOVER_RADIUS: f32 = 4.0;
-/// 菜单窗口圆角半径（Win10 退回窗口区域时使用，与 Win11 小圆角一致）。
-const WINDOW_RADIUS: f32 = 4.0;
+/// 菜单窗口圆角半径。Win11 由 DWM 的小圆角属性负责；Win10 没有该属性，
+/// 退回窗口区域裁切，区域在 100% 下弯得比 DWM 更“钝”，取 6 才与 Win11 的小圆角视觉接近。
+const WINDOW_RADIUS: f32 = 6.0;
 /// 系统经典子菜单箭头的右边缘与行右边缘的距离（100% DPI 实测）。
 const ARROW_RIGHT_GAP: f32 = 9.0;
 /// 线条式子菜单箭头的水平宽度、垂直高度与线宽（100% DPI）。
@@ -106,6 +108,17 @@ const COMPOSE_TIMER: usize = 0x4C44;
 /// 本次 `WM_DRAWITEM`，用几轮幂等整窗合图把最终画面补上（内容相同，重复绘制不可见）。
 const COMPOSE_DELAY_MS: u32 = 20;
 const COMPOSE_MAX_ROUNDS: u32 = 8;
+
+/// 菜单窗口的窗口类名。菜单只有 HMENU，没有公开的窗口句柄，只能按类名在本次线程里认领。
+const MENU_WINDOW_CLASS: [u16; 7] = [
+    b'#' as u16,
+    b'3' as u16,
+    b'2' as u16,
+    b'7' as u16,
+    b'6' as u16,
+    b'8' as u16,
+    0,
+];
 
 /// 当前线程正在显示的菜单里的一项。
 struct Entry {
@@ -634,7 +647,99 @@ fn widened_item_width(width: i32, classic: i32) -> i32 {
     (((width + classic) as f32) * WIDE_MENU_RATIO).round() as i32 - classic
 }
 
+/// `EnumThreadWindows` 的回调：收集本线程里还没被任何菜单认领的 `#32768` 窗口。
+///
+/// SAFETY: lparam 由 `claim_window` 传入，指向调用栈上有效的 (已绑定句柄, 候选句柄)。
+unsafe extern "system" fn collect_menu_windows(window: HWND, lparam: LPARAM) -> i32 {
+    // SAFETY: 见函数文档。
+    let ctx = unsafe { &mut *(lparam as *mut (Vec<isize>, Vec<isize>)) };
+    let handle = window as isize;
+    if ctx.0.contains(&handle) {
+        return 1;
+    }
+    let mut class = [0u16; 16];
+    // SAFETY: window 由系统在枚举时提供；缓冲区在本栈上。
+    let len = unsafe { GetClassNameW(window, class.as_mut_ptr(), class.len() as i32) };
+    let expected = MENU_WINDOW_CLASS.len() - 1;
+    if len > 0 && len as usize == expected && class[..expected] == MENU_WINDOW_CLASS[..expected] {
+        ctx.1.push(handle);
+    }
+    1
+}
+
+/// 把尚未认领的菜单窗口分配给指定菜单；已经认领过就直接返回。
+///
+/// Win10 上 `WM_DRAWITEM` 的绘制 DC 是宿主自己的缓冲 DC，`WindowFromDC` 必然返回 NULL，
+/// 不能等到绘制时再绑定。`WM_MEASUREITEM` 发生时菜单窗口已经创建、首帧还没画，
+/// 此刻按类名认领，就能在首帧之前装上子类过程，让圆角、主题外壳与文字一次到位。
+fn claim_window(session: &mut Session, menu: isize) -> Option<isize> {
+    if let Some(window) = session
+        .menus
+        .iter()
+        .find(|layout| layout.menu == menu)
+        .and_then(|layout| layout.window)
+    {
+        return Some(window);
+    }
+    let bound: Vec<isize> = session
+        .menus
+        .iter()
+        .filter_map(|layout| layout.window)
+        .collect();
+    let mut ctx: (Vec<isize>, Vec<isize>) = (bound, Vec::new());
+    // SAFETY: 只枚举本线程顶层窗口；回调只读句柄与类名，结果写回 ctx。
+    unsafe {
+        EnumThreadWindows(
+            GetCurrentThreadId(),
+            Some(collect_menu_windows),
+            &mut ctx as *mut _ as LPARAM,
+        );
+    }
+    // 同时存在多个未认领的菜单窗口时无法判断哪个对应当前菜单（例如子菜单窗口可能已经
+    // 提前创建），宁可留给绘制阶段按项编号确认，也不要把 A 菜单的内容画进 B 菜单。
+    if ctx.1.len() != 1 {
+        log(&format!(
+            "claim menu={menu:#x} candidates={} (skip)",
+            ctx.1.len()
+        ));
+        return None;
+    }
+    let window = ctx.1[0];
+    let layout = menu_layout(session, menu);
+    layout.window = Some(window);
+    layout.rounded = false;
+    layout.size = None;
+    layout.compose_rounds = 0;
+    // SAFETY: 菜单窗口属于本线程；保存原过程再换上子类过程，只做绘制补正。
+    layout.original = unsafe {
+        SetWindowLongPtrW(
+            window as HWND,
+            GWLP_WNDPROC,
+            menu_window_proc as *const () as isize,
+        )
+    };
+    log(&format!("claim menu={menu:#x} window={window:#x}"));
+    Some(window)
+}
+
 fn measure(item: &mut MEASUREITEMSTRUCT) {
+    // 首帧绘制发生在窗口创建之后、WM_DRAWITEM 之前：在这里认领窗口，
+    // Win10 才能在第一帧就带上圆角与主题外壳，而不是等鼠标划进菜单。
+    SESSION.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let Some(session) = slot.as_mut() else {
+            return;
+        };
+        let Some(entry) = item
+            .itemData
+            .checked_sub(1)
+            .and_then(|index| session.entries.get(index))
+        else {
+            return;
+        };
+        let menu = entry.menu;
+        claim_window(session, menu);
+    });
     let computed = SESSION.with(|slot| {
         let session = slot.borrow();
         let session = session.as_ref()?;
@@ -946,6 +1051,42 @@ unsafe extern "system" fn menu_window_proc(
         schedule_compose(window);
         return 0;
     }
+    if msg == windows_sys::Win32::UI::WindowsAndMessaging::WM_WINDOWPOSCHANGED {
+        // 窗口刚定下尺寸、首帧还没画：先把圆角装好，否则第一帧是直角、之后才变圆。
+        let mut size = None;
+        SESSION.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            let Some(session) = slot.as_mut() else {
+                return;
+            };
+            let Some(layout) = session
+                .menus
+                .iter_mut()
+                .find(|layout| layout.window == Some(window as isize))
+            else {
+                return;
+            };
+            if layout.rounded {
+                return;
+            }
+            let mut rect = RECT::default();
+            // SAFETY: window 是当前菜单窗口。
+            if unsafe { GetWindowRect(window, &mut rect) } == 0 {
+                return;
+            }
+            let width = rect.right - rect.left;
+            let height = rect.bottom - rect.top;
+            if width <= 0 || height <= 0 {
+                return;
+            }
+            layout.rounded = true;
+            layout.size = Some((width, height));
+            size = Some((width, height));
+        });
+        if let Some((width, height)) = size {
+            apply_native_rounding(window, width, height);
+        }
+    }
     if let Some(name) = message_name(msg) {
         log(&format!("window {name} window={:#x}", window as isize));
     }
@@ -974,6 +1115,26 @@ unsafe extern "system" fn menu_window_proc(
         // `WM_DRAWITEM` 之后再刷一遍底色，先画的内容会被盖掉，只有排在后面的才留得住。
         log("window WM_PAINT composed after system paint");
         compose_window(window);
+    }
+    if msg == windows_sys::Win32::UI::WindowsAndMessaging::WM_NCDESTROY {
+        // 窗口销毁后清掉绑定，避免后续菜单复用一个已经失效的句柄。
+        SESSION.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            let Some(session) = slot.as_mut() else {
+                return;
+            };
+            if let Some(layout) = session
+                .menus
+                .iter_mut()
+                .find(|layout| layout.window == Some(window as isize))
+            {
+                layout.window = None;
+                layout.original = 0;
+                layout.rounded = false;
+                layout.size = None;
+                layout.compose_rounds = 0;
+            }
+        });
     }
     result
 }
@@ -1020,39 +1181,43 @@ fn schedule_compose(window: HWND) {
 ///
 /// 返回 false 表示窗口此刻还不能绘制（尚未显示或尺寸为 0），需要再排一轮。
 fn compose_window(window: HWND) -> bool {
-    let mut painted = false;
-    SESSION.with(|slot| {
-        let slot = slot.borrow();
-        let Some(session) = slot.as_ref() else {
-            return;
+    let mut rounding = None;
+    let painted = SESSION.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let Some(session) = slot.as_mut() else {
+            return false;
         };
-        let Some(layout) = session
+        let Some(index) = session
             .menus
             .iter()
-            .find(|layout| layout.window == Some(window as isize))
+            .position(|layout| layout.window == Some(window as isize))
         else {
-            return;
+            return false;
         };
         let mut window_rect = RECT::default();
         // SAFETY: window 是当前菜单窗口。
         if unsafe { GetWindowRect(window, &mut window_rect) } == 0 {
-            return;
+            return false;
         }
         let width = window_rect.right - window_rect.left;
         let height = window_rect.bottom - window_rect.top;
         if width <= 0 || height <= 0 {
-            return;
+            return false;
         }
         // SAFETY: 只查询窗口可见性。
         if unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(window) } == 0 {
-            return;
+            return false;
         }
+        // Win10 上 user32 会在窗口定位/显示的最后阶段重置窗口区域，只设一次会丢；
+        // 所以每轮合图都重设一次（不重绘），等 user32 收手后区域就留住了。
+        rounding = Some((width, height));
+        let layout = &session.menus[index];
         let scale = scale(session.dpi);
         // SAFETY: window 是菜单窗口；DC 只在本函数内获取与释放。
         unsafe {
             let dc = GetDCEx(window, std::ptr::null_mut(), DCX_WINDOW | DCX_CACHE);
             if dc.is_null() {
-                return;
+                return false;
             }
             // 系统可能在高亮色下补画自己的子菜单箭头，位置随系统版本/主题变化。
             // 整窗从底重绘一次把系统箭头一并盖掉，再画我们的箭头，避免 Win10 出现两个交错箭头。
@@ -1077,8 +1242,11 @@ fn compose_window(window: HWND) -> bool {
             }
             ReleaseDC(window, dc);
         }
-        painted = true;
+        true
     });
+    if let Some((width, height)) = rounding {
+        apply_native_rounding(window, width, height);
+    }
     painted
 }
 
@@ -1124,20 +1292,25 @@ fn render(session: &Session, layout: &MenuLayout, dc: *mut c_void, width: i32, h
     });
 }
 
-/// 只重绘一个菜单项所在行，避免悬停时整窗重绘导致高亮与箭头跳动。
-fn render_item(session: &Session, layout: &MenuLayout, dc: *mut c_void, width: i32, id: usize) {
+/// 在给定行矩形里画一项；行矩形来自本模块布局，或系统在 `WM_DRAWITEM` 里给的 `rcItem`。
+fn render_row(session: &Session, layout: &MenuLayout, dc: *mut c_void, row: RECT, id: usize) {
     let Some(entry) = session.entries.get(id.saturating_sub(1)) else {
         return;
     };
     if entry.separator {
         return;
     }
-    let Some(row) = row_rect(session, layout, width, id) else {
-        return;
-    };
     buffered(dc, &row, |target, area| {
         draw_row(session, layout, target, area, id, entry, layout.hot == Some(id));
     });
+}
+
+/// 只重绘一个菜单项所在行，避免悬停时整窗重绘导致高亮与箭头跳动。
+fn render_item(session: &Session, layout: &MenuLayout, dc: *mut c_void, width: i32, id: usize) {
+    let Some(row) = row_rect(session, layout, width, id) else {
+        return;
+    };
+    render_row(session, layout, dc, row, id);
 }
 
 /// Win11 支持窗口圆角偏好与边框颜色；Win10 上申请圆角会失败，
@@ -1164,6 +1337,7 @@ fn apply_native_rounding(window: HWND, width: i32, height: i32) {
         );
     }
     if result == 0 {
+        log(&format!("rounding dwm ok {width}x{height}"));
         return;
     }
     // SAFETY: 只读窗口 DPI。
@@ -1172,9 +1346,16 @@ fn apply_native_rounding(window: HWND, width: i32, height: i32) {
     // SAFETY: 区域在 SetWindowRgn 成功后由系统接管，失败时自行释放。
     unsafe {
         let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, diameter, diameter);
-        if !region.is_null() && SetWindowRgn(window, region, 1) == 0 {
-            DeleteObject(region as *mut _);
+        let mut ok = 0;
+        if !region.is_null() {
+            ok = SetWindowRgn(window, region, 1);
+            if ok == 0 {
+                DeleteObject(region as *mut _);
+            }
         }
+        log(&format!(
+            "rounding region {width}x{height} dpi={dpi} dwm=0x{result:x} region_ok={ok}"
+        ));
     }
 }
 
@@ -1195,13 +1376,33 @@ fn draw(item: &DRAWITEMSTRUCT) {
     let Some(menu) = prepared else {
         return;
     };
-    // SAFETY: hDC 属于菜单窗口的客户区 DC，可反查其窗口。
-    let window = unsafe { WindowFromDC(item.hDC) };
+    // Win11 的绘制 DC 就是菜单窗口 DC，可以反查；Win10 给的是宿主缓冲 DC，反查必然为 NULL，
+    // 这时按窗口类名认领（测量阶段通常已经认领过，这里只是兜底）。
+    let mut window = unsafe { WindowFromDC(item.hDC) };
     if window.is_null() {
+        if let Some(claimed) = SESSION.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            slot.as_mut()
+                .and_then(|session| claim_window(session, menu))
+        }) {
+            window = claimed as HWND;
+        }
+    }
+    if window.is_null() {
+        // 连窗口都认领不到（例如宿主用了别的绘制路径）：直接按系统给的 rcItem 画，
+        // 至少保证首帧有文字，而不是退回系统空白项。
         log(&format!(
-            "draw item={} hDC={:?} WindowFromDC=NULL",
-            item.itemData, item.hDC
+            "draw item={} WindowFromDC=NULL 无候选窗口，按 rcItem 直绘",
+            item.itemData
         ));
+        SESSION.with(|slot| {
+            let session = slot.borrow();
+            if let Some(session) = session.as_ref() {
+                if let Some(layout) = session.menus.iter().find(|layout| layout.menu == menu) {
+                    render_row(session, layout, item.hDC, item.rcItem, item.itemData);
+                }
+            }
+        });
         return;
     }
     let window_isize = window as isize;
@@ -1262,28 +1463,39 @@ fn draw(item: &DRAWITEMSTRUCT) {
         // SAFETY: window 是刚反查到的有效窗口。
         unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(window) },
     ));
+    if width <= 0 || height <= 0 {
+        // 窗口还没定尺寸：先按 rcItem 画，合图时再按真实尺寸重画。
+        SESSION.with(|slot| {
+            let session = slot.borrow();
+            if let Some(session) = session.as_ref() {
+                if let Some(layout) = session.menus.iter().find(|layout| layout.menu == menu) {
+                    render_row(session, layout, item.hDC, item.rcItem, item.itemData);
+                }
+            }
+        });
+        return;
+    }
     if needs_rounding {
         apply_native_rounding(window, width, height);
-    }
-    // SAFETY: 取窗口 DC（含非客户区），用于整窗外壳与菜单项绘制。
-    let dc = unsafe { GetDCEx(window, std::ptr::null_mut(), DCX_WINDOW | DCX_CACHE) };
-    if dc.is_null() {
-        return;
     }
     SESSION.with(|slot| {
         let session = slot.borrow();
         if let Some(session) = session.as_ref() {
             if let Some(layout) = session.menus.iter().find(|layout| layout.menu == menu) {
-                // 只画当前行：宿主在这个回调里通常已把 DC 裁剪到该项矩形，
-                // 整窗绘制会被裁掉（Win10 主题菜单），必须留到 `compose_window` 里做。
-                render_item(session, layout, dc, width, item.itemData);
+                // 直接画进系统给的 DC：这是本次绘制唯一有效的目标，
+                // 画到窗口 DC 上会被宿主随后的缓冲拷贝覆盖。
+                render_item(session, layout, item.hDC, width, item.itemData);
+                // 子菜单项的线条箭头也在本行内补画，首帧不会留下系统的实心箭头。
+                if let Some(entry) = session.entries.get(item.itemData.saturating_sub(1))
+                    && entry.submenu
+                    && let Some(row) = row_rect(session, layout, width, item.itemData)
+                {
+                    let content = content_rect(session, layout, item.itemData, entry, &row);
+                    draw_submenu_arrow(item.hDC, &content, scale(session.dpi));
+                }
             }
         }
     });
-    // SAFETY: dc 由 GetDCEx 获取。
-    unsafe {
-        ReleaseDC(window, dc);
-    }
     // SAFETY: window 是当前菜单窗口；私有消息只会由本窗口的菜单循环派发。
     // 系统在 WM_DRAWITEM 返回后可能用高亮色补画箭头，这里把补画排到本轮绘制之后。
     unsafe {
