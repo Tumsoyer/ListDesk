@@ -3,6 +3,7 @@
 // 发布版不弹控制台窗口；调试版保留 stderr，便于开发时看日志。
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod autostart;
 mod clipboard;
 mod cover;
 mod ctxmenu;

@@ -57,6 +57,7 @@ const CMD_REPAIR: usize = 1;
 const CMD_QUIT: usize = 2;
 const CMD_WRITE: usize = 3;
 const CMD_HIDDEN: usize = 4;
+const CMD_AUTOSTART: usize = 5;
 const TRAY_ID: u32 = 1;
 /// 嵌入 exe 的图标资源 ID，与 `assets/icon/listdesk.rc` 保持一致。
 const ICON_ID: u16 = 1;
@@ -525,6 +526,7 @@ fn show_menu(hwnd: HWND) {
     crate::menu_owner::begin(hwnd as isize);
     crate::menu_owner::add_item(raw, CMD_WRITE, "允许修改桌面项", writable, false);
     crate::menu_owner::add_item(raw, CMD_HIDDEN, "显示隐藏文件", showing_hidden, false);
+    crate::menu_owner::add_item(raw, CMD_AUTOSTART, "开机启动", autostart_enabled(), false);
     crate::menu_owner::add_separator(raw);
     crate::menu_owner::add_item(raw, CMD_REPAIR, "修复桌面层级", false, false);
     crate::menu_owner::add_item(raw, CMD_QUIT, "退出", false, false);
@@ -571,6 +573,19 @@ fn show_menu(hwnd: HWND) {
             }
             wake();
         }
+        CMD_AUTOSTART => {
+            let was = crate::autostart::is_enabled();
+            if crate::autostart::set_enabled(!was) {
+                let (title, text) = if was {
+                    ("列桌 ListDesk", "已取消开机启动")
+                } else {
+                    ("列桌 ListDesk", "已设置开机启动，下次登录时自动运行")
+                };
+                notify(title, text);
+            } else {
+                notify("列桌 ListDesk", "设置开机启动失败，请检查注册表权限");
+            }
+        }
         CMD_QUIT => {
             if let Some(quit) = QUIT.get() {
                 quit.store(true, Ordering::Release);
@@ -579,6 +594,11 @@ fn show_menu(hwnd: HWND) {
         }
         _ => {}
     }
+}
+
+/// 每次弹菜单都重新读注册表，保证系统设置里改过的状态也能反映出来。
+fn autostart_enabled() -> bool {
+    crate::autostart::is_enabled()
 }
 
 fn wake() {
