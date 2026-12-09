@@ -562,6 +562,7 @@ unsafe extern "system" fn tray_wndproc(
         TRAY_CALLBACK => {
             // v4 回调：lParam 低位是事件，左键换成 NIN_SELECT / NIN_KEYSELECT。
             let event = (lparam as u32) & 0xffff;
+            log(&format!("callback event={event:#06x}"));
             if matches!(
                 event,
                 WM_RBUTTONUP | WM_LBUTTONUP | WM_CONTEXTMENU | NIN_SELECT | NIN_KEYSELECT
