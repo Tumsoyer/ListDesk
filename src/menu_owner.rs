@@ -108,6 +108,9 @@ const COMPOSE_TIMER: usize = 0x4C44;
 /// 本次 `WM_DRAWITEM`，用几轮幂等整窗合图把最终画面补上（内容相同，重复绘制不可见）。
 const COMPOSE_DELAY_MS: u32 = 20;
 const COMPOSE_MAX_ROUNDS: u32 = 8;
+/// 窗口尚未显示时允许的重排次数。这类失败不占用 `COMPOSE_MAX_ROUNDS`
+/// （见 `schedule_compose`），总数上仍然封顶，避免窗口始终不显示时无限重排。
+const COMPOSE_MAX_MISSES: u32 = 100;
 
 /// 菜单窗口的窗口类名。菜单只有 HMENU，没有公开的窗口句柄，只能按类名在本次线程里认领。
 const MENU_WINDOW_CLASS: [u16; 7] = [
@@ -147,8 +150,12 @@ struct MenuLayout {
     rounded: bool,
     /// 上次绘制时看到的窗口尺寸；变化时说明首帧绘制发生在窗口定尺寸之前。
     size: Option<(i32, i32)>,
-    /// 已经排过的延迟整窗合图轮数，避免窗口始终不可见时无限重试。
+    /// 已经排过的延迟整窗合图轮数（窗口可见后才计数）。
     compose_rounds: u32,
+    /// 窗口还没显示时失败的重排次数，只用于封顶，不计入 `compose_rounds`。
+    compose_misses: u32,
+    /// 是否已成功合图一次；用于窗口刚显示时补投合图，且不会与重设区域互相触发。
+    composed: bool,
     /// 菜单窗口的原子类过程；用于把系统消息原样转发。
     original: isize,
 }
@@ -458,6 +465,8 @@ fn menu_layout<'a>(session: &'a mut Session, menu: isize) -> &'a mut MenuLayout 
         rounded: false,
         size: None,
         compose_rounds: 0,
+        compose_misses: 0,
+        composed: false,
         original: 0,
     });
     session.menus.last_mut().unwrap()
@@ -710,6 +719,8 @@ fn claim_window(session: &mut Session, menu: isize) -> Option<isize> {
     layout.rounded = false;
     layout.size = None;
     layout.compose_rounds = 0;
+    layout.compose_misses = 0;
+    layout.composed = false;
     // SAFETY: 菜单窗口属于本线程；保存原过程再换上子类过程，只做绘制补正。
     layout.original = unsafe {
         SetWindowLongPtrW(
@@ -1038,6 +1049,23 @@ unsafe extern "system" fn menu_window_proc(
         }
         return 0;
     }
+    if msg == windows_sys::Win32::UI::WindowsAndMessaging::WM_NCPAINT {
+        // 经典菜单在这一步用原生颜色画 1px 立体边框与内边距，而且常常排在整窗合图
+        // 之后（窗口定位、显示阶段的最后一次重绘），菜单上边或侧边因此会留一圈
+        // 原生色，直到鼠标划进菜单才有下一次合图盖掉。直接整窗画成菜单主题并跳过
+        // 原过程，原生外观从一开始就不会出现。
+        if paint_window(window) {
+            return 0;
+        }
+    }
+    if msg == windows_sys::Win32::UI::WindowsAndMessaging::WM_PRINTCLIENT && wparam != 0 {
+        // 菜单宿主用自己的缓冲画首帧：它把缓冲 DC 交给菜单窗口的 WM_PRINTCLIENT，
+        // 画完再整块拷到窗口上。这一步排在本模块合图之后，就会把原生底色与边框
+        // 盖回来。直接把整窗内容画进它给的 DC，拷上屏幕的就一直是最终样式。
+        if paint_into(window, wparam as *mut c_void) {
+            return 0;
+        }
+    }
     if msg == windows_sys::Win32::UI::WindowsAndMessaging::WM_TIMER
         && wparam == COMPOSE_TIMER
     {
@@ -1085,6 +1113,27 @@ unsafe extern "system" fn menu_window_proc(
         });
         if let Some((width, height)) = size {
             apply_native_rounding(window, width, height);
+        }
+        // 窗口显示出来的这一刻补投一次合图：高 DPI 下首帧绘制发生在窗口定位、
+        // 显示之前，那时排的合图必然失败，等窗口真正可见时轮数往往已经用完。
+        // `composed` 保证只补一次，避免与“重设区域 → 窗口位置变化”互相触发。
+        let pending = SESSION.with(|slot| {
+            let slot = slot.borrow();
+            let Some(session) = slot.as_ref() else {
+                return false;
+            };
+            session
+                .menus
+                .iter()
+                .find(|layout| layout.window == Some(window as isize))
+                .is_some_and(|layout| !layout.composed && !layout.items.is_empty())
+        });
+        // SAFETY: window 是当前菜单窗口，只查询可见性。
+        if pending && window_visible(window) {
+            // SAFETY: 只为把合图排在本轮系统绘制之后。
+            unsafe {
+                PostMessageW(window, WM_MENU_REPAINT_ARROW, 0, 0);
+            }
         }
     }
     if let Some(name) = message_name(msg) {
@@ -1136,32 +1185,51 @@ unsafe extern "system" fn menu_window_proc(
                 layout.rounded = false;
                 layout.size = None;
                 layout.compose_rounds = 0;
+                layout.compose_misses = 0;
+                layout.composed = false;
             }
         });
     }
     result
 }
 
+/// 菜单窗口是否已经显示出来；合图与延迟重排都以它为前提。
+fn window_visible(window: HWND) -> bool {
+    // SAFETY: 只查询窗口可见性。
+    (unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(window) }) != 0
+}
+
 /// 为该菜单窗口排一次延迟合图；最多补 `COMPOSE_MAX_ROUNDS` 轮。
+///
+/// 窗口还没显示时合图必然失败（高 DPI 下菜单项绘制早于窗口定位、显示，
+/// 整个弹出过程甚至不发 `WM_PAINT`），这类失败不能计入轮数：否则轮数会在窗口
+/// 真正可见之前用尽，原生边框一直留到鼠标划进菜单才被合成掉。
 fn schedule_compose(window: HWND) {
-    let rounds = SESSION.with(|slot| {
+    let proceed = SESSION.with(|slot| {
         let mut slot = slot.borrow_mut();
         let Some(session) = slot.as_mut() else {
-            return None;
+            return false;
         };
-        session
+        let Some(layout) = session
             .menus
             .iter_mut()
             .find(|layout| layout.window == Some(window as isize))
-            .map(|layout| {
-                layout.compose_rounds += 1;
-                layout.compose_rounds
-            })
+        else {
+            return false;
+        };
+        if !window_visible(window) {
+            layout.compose_misses += 1;
+            if layout.compose_misses > COMPOSE_MAX_MISSES {
+                return false;
+            }
+            layout.compose_rounds = 0;
+            return true;
+        }
+        layout.compose_misses = 0;
+        layout.compose_rounds += 1;
+        layout.compose_rounds <= COMPOSE_MAX_ROUNDS
     });
-    let Some(rounds) = rounds else {
-        return;
-    };
-    if rounds > COMPOSE_MAX_ROUNDS {
+    if !proceed {
         return;
     }
     // SAFETY: window 是本线程的菜单窗口，定时器随窗口销毁自动清除。
@@ -1173,6 +1241,90 @@ fn schedule_compose(window: HWND) {
             None,
         );
     }
+}
+
+/// 把整个菜单窗口画成最终样式：主题外壳、全部行、子菜单箭头。
+///
+/// 幂等，可在任何一次绘制里重复调用（合图、`WM_NCPAINT` 补画都用它）。
+fn draw_full(session: &Session, layout: &MenuLayout, dc: *mut c_void, width: i32, height: i32) {
+    let scale = scale(session.dpi);
+    render(session, layout, dc, width, height);
+    let mut top = px(scale, ITEM_TOP);
+    for id in &layout.items {
+        let Some(entry) = session.entries.get(id.saturating_sub(1)) else {
+            break;
+        };
+        let row_height = row_height(session, layout, *id, entry);
+        if entry.submenu {
+            let row = RECT {
+                left: px(scale, ITEM_LEFT),
+                top,
+                right: width - px(scale, ITEM_LEFT),
+                bottom: top + row_height,
+            };
+            let content = content_rect(session, layout, *id, entry, &row);
+            draw_submenu_arrow(dc, &content, scale);
+        }
+        top += row_height;
+    }
+}
+
+/// 把整窗画成最终样式；`target` 为空表示画到窗口自己的 DC，否则画到调用方给的 DC。
+///
+/// 两个通道都要用：`WM_NCPAINT` 是经典菜单补画原生边框的时机，`WM_PRINTCLIENT`
+/// 是菜单宿主往自己的缓冲里画首帧的时机（画完再整块拷到窗口上）。两者都可能排在
+/// 整窗合图之后，谁最后画谁说了算，所以这两处都直接画成最终样式。
+fn paint_window_to(window: HWND, target: Option<*mut c_void>) -> bool {
+    SESSION.with(|slot| {
+        let slot = slot.borrow();
+        let Some(session) = slot.as_ref() else {
+            return false;
+        };
+        let Some(layout) = session
+            .menus
+            .iter()
+            .find(|layout| layout.window == Some(window as isize))
+        else {
+            return false;
+        };
+        if layout.items.is_empty() {
+            return false;
+        }
+        let mut rect = RECT::default();
+        // SAFETY: window 是当前菜单窗口，只读取尺寸。
+        if unsafe { GetWindowRect(window, &mut rect) } == 0 {
+            return false;
+        }
+        let width = rect.right - rect.left;
+        let height = rect.bottom - rect.top;
+        if width <= 0 || height <= 0 {
+            return false;
+        }
+        if let Some(dc) = target {
+            draw_full(session, layout, dc, width, height);
+            return true;
+        }
+        // SAFETY: DC 只在本函数内获取与释放。
+        unsafe {
+            let dc = GetDCEx(window, std::ptr::null_mut(), DCX_WINDOW | DCX_CACHE);
+            if dc.is_null() {
+                return false;
+            }
+            draw_full(session, layout, dc, width, height);
+            ReleaseDC(window, dc);
+        }
+        true
+    })
+}
+
+/// 在窗口自己的 DC 上补画一次整窗（`WM_NCPAINT` 用）。
+fn paint_window(window: HWND) -> bool {
+    paint_window_to(window, None)
+}
+
+/// 把整窗画进调用方给的 DC（`WM_PRINTCLIENT` 用）。
+fn paint_into(window: HWND, dc: *mut c_void) -> bool {
+    paint_window_to(window, Some(dc))
 }
 
 /// 整窗合图：铺主题外壳、逐行绘制、补画子菜单箭头。
@@ -1207,15 +1359,14 @@ fn compose_window(window: HWND) -> bool {
         if width <= 0 || height <= 0 {
             return false;
         }
-        // SAFETY: 只查询窗口可见性。
-        if unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(window) } == 0 {
+        if !window_visible(window) {
+            log("compose skipped invisible");
             return false;
         }
         // Win10 上 user32 会在窗口定位/显示的最后阶段重置窗口区域，只设一次会丢；
         // 所以每轮合图都重设一次（不重绘），等 user32 收手后区域就留住了。
         rounding = Some((width, height));
         let layout = &session.menus[index];
-        let scale = scale(session.dpi);
         // SAFETY: window 是菜单窗口；DC 只在本函数内获取与释放。
         unsafe {
             let dc = GetDCEx(window, std::ptr::null_mut(), DCX_WINDOW | DCX_CACHE);
@@ -1224,27 +1375,14 @@ fn compose_window(window: HWND) -> bool {
             }
             // 系统可能在高亮色下补画自己的子菜单箭头，位置随系统版本/主题变化。
             // 整窗从底重绘一次把系统箭头一并盖掉，再画我们的箭头，避免 Win10 出现两个交错箭头。
-            render(session, layout, dc, width, height);
-            let mut top = px(scale, ITEM_TOP);
-            for id in &layout.items {
-                let Some(entry) = session.entries.get(id.saturating_sub(1)) else {
-                    break;
-                };
-                let height = row_height(session, layout, *id, entry);
-                if entry.submenu {
-                    let row = RECT {
-                        left: px(scale, ITEM_LEFT),
-                        top,
-                        right: width - px(scale, ITEM_LEFT),
-                        bottom: top + height,
-                    };
-                    let content = content_rect(session, layout, *id, entry, &row);
-                    draw_submenu_arrow(dc, &content, scale);
-                }
-                top += height;
-            }
+            draw_full(session, layout, dc, width, height);
             ReleaseDC(window, dc);
         }
+        session.menus[index].composed = true;
+        log(&format!(
+            "compose ok window={}x{}",
+            width, height
+        ));
         true
     });
     if let Some((width, height)) = rounding {
@@ -1468,8 +1606,7 @@ fn draw(item: &DRAWITEMSTRUCT) {
         item.rcItem.top,
         item.rcItem.right,
         item.rcItem.bottom,
-        // SAFETY: window 是刚反查到的有效窗口。
-        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(window) },
+        window_visible(window),
     ));
     if width <= 0 || height <= 0 {
         // 窗口还没定尺寸：先按 rcItem 画，合图时再按真实尺寸重画。

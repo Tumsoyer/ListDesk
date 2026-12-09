@@ -15,6 +15,9 @@ use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, CreateSolidBrush, DeleteObject, FillRect, EndPaint, PAINTSTRUCT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::HiDpi::{
+    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW, GetMessageW,
     KillTimer, PostQuitMessage, RegisterClassW, SetForegroundWindow, SetTimer, ShowWindow,
@@ -42,6 +45,12 @@ fn mode() -> String {
 
 /// 弹出菜单并阻塞到用户关闭它；返回后退出进程。
 pub fn run() {
+    // 产品窗口由 winit 设为每显示器 V2 感知；实验台必须在建窗口之前做同样设置，
+    // 否则菜单会按 96 DPI 的虚拟坐标绘制，无法复现高缩放下真正的问题。
+    // SAFETY: 只改变本进程的 DPI 感知方式，且在任何窗口创建之前调用。
+    unsafe {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
     let mode = mode();
     eprintln!("menu lab: mode={mode}");
     // SAFETY: 类名与窗口名都以 NUL 结尾；只读取当前模块句柄。
