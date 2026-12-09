@@ -642,6 +642,10 @@ fn show_menu(hwnd: HWND) {
             ptr::null(),
         )
     };
+    log(&format!(
+        "menu command={command:#x} at {},{}",
+        point.x, point.y
+    ));
     // SAFETY: menu 由本函数创建，使用完毕销毁。
     unsafe {
         DestroyMenu(menu);
