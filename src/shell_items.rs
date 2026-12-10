@@ -534,6 +534,35 @@ fn icon_rgba_pidl(pidl: *mut ITEMIDLIST, size: u32) -> Option<(u32, u32, Vec<u8>
     fallback_icon_rgba(Some(pidl), None, size)
 }
 
+/// 自下而上存储的 32 位 BGRA DIB 转成 CPUI 要的不透明 RGBA。
+///
+/// `CreateDIBSection` 的 `biHeight` 为正时，内存首行是图像末行；
+/// 直接按内存顺序读会让整批图标上下颠倒。`DrawIconEx` 写入的是预乘 alpha，
+/// 不还原会让半透明边缘压暗，看起来像图标自带黑描边。
+fn rgba_from_bgra_bottom_up(bgra: &[u8], size: u32) -> Vec<u8> {
+    let row_bytes = size as usize * 4;
+    let mut rgba = vec![0u8; row_bytes * size as usize];
+    for row in 0..size as usize {
+        let source_row = size as usize - 1 - row;
+        let source = &bgra[source_row * row_bytes..(source_row + 1) * row_bytes];
+        let target = &mut rgba[row * row_bytes..(row + 1) * row_bytes];
+        for (pixel, out) in source.chunks_exact(4).zip(target.chunks_exact_mut(4)) {
+            let alpha = u32::from(pixel[3]);
+            if alpha == 0 {
+                continue;
+            }
+            let unpremultiply = |value: u8| {
+                ((u32::from(value) * 255 + alpha / 2) / alpha).min(255) as u8
+            };
+            out[0] = unpremultiply(pixel[2]);
+            out[1] = unpremultiply(pixel[1]);
+            out[2] = unpremultiply(pixel[0]);
+            out[3] = pixel[3];
+        }
+    }
+    rgba
+}
+
 fn dib_from_icon(icon: HICON, size: u32) -> Option<(u32, u32, Vec<u8>)> {
     // SAFETY: 取得屏幕 DC，随后在同一函数内释放。
     let screen = unsafe { GetDC(ptr::null_mut()) };
@@ -586,25 +615,7 @@ fn dib_from_icon(icon: HICON, size: u32) -> Option<(u32, u32, Vec<u8>)> {
         );
         let len = (size as usize) * (size as usize) * 4;
         let bgra = std::slice::from_raw_parts(bits.cast::<u8>(), len);
-        let mut rgba = Vec::with_capacity(len);
-        for pixel in bgra.chunks_exact(4) {
-            // DrawIconEx 画出的 DIB 是预乘 alpha；Frame::pixels 需要非预乘 RGBA。
-            // 不还原会让半透明边缘压暗，看起来像图标自带黑描边。
-            let alpha = u32::from(pixel[3]);
-            if alpha == 0 {
-                rgba.extend_from_slice(&[0, 0, 0, 0]);
-            } else {
-                let unpremultiply = |value: u8| {
-                    ((u32::from(value) * 255 + alpha / 2) / alpha).min(255) as u8
-                };
-                rgba.extend_from_slice(&[
-                    unpremultiply(pixel[2]),
-                    unpremultiply(pixel[1]),
-                    unpremultiply(pixel[0]),
-                    pixel[3],
-                ]);
-            }
-        }
+        let rgba = rgba_from_bgra_bottom_up(bgra, size);
         windows_sys::Win32::Graphics::Gdi::SelectObject(dc, old);
         DeleteObject(bitmap);
         DeleteDC(dc);
@@ -1074,6 +1085,28 @@ fn _handle_type(_: HANDLE) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn icon_rows_are_flipped_out_of_the_dib() {
+        // 2×2 的自下而上 DIB：内存首行是图像末行。
+        // BGRA 里 [255,0,0,255] 是纯蓝，[0,0,255,255] 是纯红。
+        let blue = [255u8, 0, 0, 0xff];
+        let red = [0u8, 0, 0xff, 0xff];
+        let bgra: Vec<u8> = [blue, blue, red, red].concat();
+        let rgba = rgba_from_bgra_bottom_up(&bgra, 2);
+        // 输出首行应是图像首行（红），通道也从 BGRA 转成 RGBA。
+        assert_eq!(&rgba[0..4], &[0xff, 0, 0, 0xff]);
+        assert_eq!(&rgba[8..12], &[0, 0, 0xff, 0xff]);
+        // 全透明像素保持全零。
+        let clear = [0u8; 16];
+        assert_eq!(rgba_from_bgra_bottom_up(&clear, 2), vec![0u8; 16]);
+        // 半透明像素还原预乘：(64×255+64)/128 = 128。
+        let premultiplied = [64u8, 64, 64, 128];
+        assert_eq!(
+            rgba_from_bgra_bottom_up(&premultiplied, 1),
+            vec![128, 128, 128, 128]
+        );
+    }
 
     #[test]
     fn human_size_matches_explorer_style() {
