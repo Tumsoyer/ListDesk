@@ -40,13 +40,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
-/// 排查托盘时可用 CPUIDESKTOP_TRAY_LOG=1 打开临时日志。
+/// 排查托盘时可用 LISTDESK_TRAY_LOG=1 打开临时日志。
 fn log(message: &str) {
     use std::io::Write;
-    if std::env::var_os("CPUIDESKTOP_TRAY_LOG").is_none() {
+    if std::env::var_os("LISTDESK_TRAY_LOG").is_none() {
         return;
     }
-    let path = std::env::temp_dir().join("cpui-desktop-tray.log");
+    let path = std::env::temp_dir().join("listdesk-tray.log");
     if let Ok(mut file) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -210,7 +210,7 @@ fn tray_data(hwnd: HWND, icon: HICON) -> NOTIFYICONDATAW {
     data.hIcon = icon;
     // uVersion 与已弃用的 uTimeout 是同一个联合体字段，这里只写版本号。
     data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
-    let tip = wide("列桌 ListDesk");
+    let tip = wide("列表桌面 ListDesk");
     for (slot, unit) in data.szTip.iter_mut().zip(tip.iter()) {
         *slot = *unit;
     }
@@ -225,7 +225,7 @@ pub fn notify(title: &str, text: &str) {
 
 /// 通知已经在运行的实例弹托盘气泡；找不到托盘窗口时返回 false。
 pub fn notify_running_instance() -> bool {
-    let class = wide("cpui-desktop-tray");
+    let class = wide("ListDeskTray");
     for _ in 0..10 {
         // SAFETY: 类名以 NUL 结尾；托盘窗口是隐藏的顶层窗口。
         let hwnd = unsafe { FindWindowW(class.as_ptr(), ptr::null()) };
@@ -255,7 +255,7 @@ fn show_toast(title: &str, text: &str) {
 fn show_toast_window() {
     // SAFETY: 窗口、GDI 对象与区域都在本线程创建和销毁。
     unsafe {
-        let class_name = wide("cpui-desktop-toast");
+        let class_name = wide("ListDeskToast");
         let window_title = wide("ListDesk");
         let instance = GetModuleHandleW(ptr::null());
         let class = WNDCLASSW {
@@ -434,7 +434,7 @@ unsafe fn paint_toast(hwnd: HWND) {
 
 fn running_message() -> u32 {
     *RUNNING_MESSAGE.get_or_init(|| {
-        let name = wide("cpui-desktop-notify-running");
+        let name = wide("ListDeskNotifyRunning");
         // SAFETY: 名字以 NUL 结尾；只读取系统分配的消息号。
         unsafe { RegisterWindowMessageW(name.as_ptr()) }
     })
@@ -496,7 +496,7 @@ fn release_tray_icon(icon: HICON) {
 }
 
 fn run() {
-    let class_name = wide("cpui-desktop-tray");
+    let class_name = wide("ListDeskTray");
     let title = wide("ListDesk");
     // SAFETY: 空模块句柄表示当前进程；只读取，不转移所有权。
     let instance = unsafe { GetModuleHandleW(ptr::null()) };
@@ -600,7 +600,7 @@ unsafe extern "system" fn tray_wndproc(
         if let Some(waker) = WAKER.get() {
             waker.wake();
         }
-        show_toast("列桌 ListDesk", "已在运行，桌面由正在运行的实例接管。");
+        show_toast("列表桌面 ListDesk", "已在运行，桌面由正在运行的实例接管。");
         return 0;
     }
     match umsg {
@@ -750,13 +750,13 @@ fn show_menu_inner(hwnd: HWND) {
             let was = crate::autostart::is_enabled();
             if crate::autostart::set_enabled(!was) {
                 let (title, text) = if was {
-                    ("列桌 ListDesk", "已取消开机启动")
+                    ("列表桌面 ListDesk", "已取消开机启动")
                 } else {
-                    ("列桌 ListDesk", "已设置开机启动，下次登录时自动运行")
+                    ("列表桌面 ListDesk", "已设置开机启动，下次登录时自动运行")
                 };
                 notify(title, text);
             } else {
-                notify("列桌 ListDesk", "设置开机启动失败，请检查注册表权限");
+                notify("列表桌面 ListDesk", "设置开机启动失败，请检查注册表权限");
             }
         }
         CMD_QUIT => {

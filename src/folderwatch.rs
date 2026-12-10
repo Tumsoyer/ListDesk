@@ -102,7 +102,7 @@ mod tests {
 
     #[test]
     fn reports_a_new_file_in_the_watched_directory() {
-        let dir = std::env::temp_dir().join(format!("cpui-desktop-watch-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("listdesk-watch-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let stop = Arc::new(AtomicBool::new(false));

@@ -36,13 +36,13 @@ pub const COVER_TITLE: &str = "ListDesk";
 /// 找到的覆盖窗口句柄；命中后直接复用，避免每个输入帧都枚举全部顶层窗口。
 static COVER_HWND: AtomicIsize = AtomicIsize::new(0);
 
-/// 排查层级时可用 CPUIDESKTOP_COVER_LOG=1 打开临时日志。
+/// 排查层级时可用 LISTDESK_COVER_LOG=1 打开临时日志。
 fn log(message: &str) {
     use std::io::Write;
-    if std::env::var_os("CPUIDESKTOP_COVER_LOG").is_none() {
+    if std::env::var_os("LISTDESK_COVER_LOG").is_none() {
         return;
     }
-    let path = std::env::temp_dir().join("cpui-desktop-cover.log");
+    let path = std::env::temp_dir().join("listdesk-cover.log");
     if let Ok(mut file) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)

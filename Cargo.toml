@@ -1,8 +1,9 @@
 [package]
-name = "cpui-desktop"
+name = "listdesk"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
+license = "MIT"
 publish = false
 
 [[bin]]

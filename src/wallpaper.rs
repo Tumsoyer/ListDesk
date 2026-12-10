@@ -351,7 +351,7 @@ mod tests {
             0xef, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
         ];
         let path = std::env::temp_dir().join(format!(
-            "cpui-desktop-wallpaper-{}.png",
+            "listdesk-wallpaper-{}.png",
             std::process::id()
         ));
         std::fs::write(&path, RED).unwrap();

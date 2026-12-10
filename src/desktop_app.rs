@@ -52,7 +52,7 @@ fn dim_rgba(rgba: &[u8]) -> Vec<u8> {
 
 fn action_log(message: &str) {
     use std::io::Write;
-    let path = std::env::temp_dir().join("cpui-desktop-actions.log");
+    let path = std::env::temp_dir().join("listdesk-actions.log");
     if let Ok(mut file) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -850,6 +850,10 @@ impl DesktopApp {
     }
 
     fn delete_selection(&mut self, permanent: bool, confirm: bool) {
+        if !self.settings.write {
+            action_log("delete_skip readonly");
+            return;
+        }
         let paths = self.selected_paths();
         if paths.is_empty() {
             return;
@@ -903,7 +907,7 @@ impl DesktopApp {
     }
 
     fn undo_delete(&mut self) {
-        if self.last_delete.is_empty() {
+        if !self.settings.write || self.last_delete.is_empty() {
             return;
         }
         let paths = std::mem::take(&mut self.last_delete);
@@ -925,7 +929,7 @@ impl DesktopApp {
     }
 
     fn redo_delete(&mut self) {
-        if self.redo_delete.is_empty() {
+        if !self.settings.write || self.redo_delete.is_empty() {
             return;
         }
         let paths = std::mem::take(&mut self.redo_delete);
@@ -1774,7 +1778,7 @@ impl App for DesktopApp {
                 }
                 // 留一点时间让首帧真正呈现到屏幕。
                 std::thread::sleep(std::time::Duration::from_millis(150));
-                tray::notify("列桌 ListDesk", "已启动，桌面已切换为列表视图。");
+                tray::notify("列表桌面 ListDesk", "已启动，桌面已切换为列表视图。");
             });
             // 列表推迟到第一帧的 `ui()` 里加载：那之前窗口还没建好，Shell 与 DPI 都未必可用。
             self.load_pending = true;
@@ -2023,6 +2027,27 @@ mod tests {
         app.select_only(Some(1));
         app.start_rename();
         assert_eq!(app.rename_selection(), (0, "folder.name".chars().count()));
+    }
+
+    #[test]
+    fn write_switch_guards_rename_and_delete() {
+        // 关闭写开关后，改名与删除（含键盘 Delete 与 Shift+Delete）都不得触碰文件。
+        let mut app = app();
+        app.settings.write = false;
+        app.select_only(Some(0));
+
+        app.start_rename();
+        assert!(app.renaming.is_none());
+
+        app.delete_selection(false, false);
+        assert!(app.last_delete.is_empty());
+        app.delete_selection(true, false);
+        assert!(app.last_delete.is_empty());
+
+        // 重新打开后改名照常进入。
+        app.settings.write = true;
+        app.start_rename();
+        assert!(app.renaming.is_some());
     }
 
     #[test]

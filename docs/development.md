@@ -2,11 +2,15 @@
 
 ## 技术基线
 
+全部建立在现有开源生态之上，不自造窗口层、图形栈或 FFI：
+
 - Rust edition 2024，`rust-version = 1.89`；二进制名 `ListDesk`，版本 `0.1.0`，不发布到 crates.io。
-  crate 名仍是工程代号 `cpui-desktop`，用户可见名称统一为「列桌 ListDesk」。
-- 绘制与窗口：`cpui 0.1.4`（启用 `jpeg` 特性），纯 CPU 光栅化。
-- Win32：`windows 0.62` 负责 shell / COM / GDI+ / DWM 等高层接口，`windows-sys 0.61` 负责
-  窗口、注册表、线程、输入、剪贴板等底层调用。
+  crate 名是 `listdesk`，用户可见名称统一为「列表桌面 ListDesk」。
+- 绘制与窗口：`cpui 0.1.4`（启用 `jpeg` 特性），纯 CPU 光栅化；其窗口层是 `winit 0.30`，
+  无障碍信息走 `accesskit 0.25`，文本分段用 `icu_segmenter`，JPEG 解码用 `zune-jpeg`。
+- Win32：`windows 0.62` 负责 shell / COM / GDI+ / DWM / UxTheme 等高层接口，`windows-sys 0.61` 负责
+  窗口、注册表、线程、输入、剪贴板等底层调用；两者都是微软官方维护的绑定。
+- 图标与版本资源：`embed-resource 3.0` 编译 `assets/icon/listdesk.rc`，无外部资源编译器依赖。
 - Release profile：fat LTO、strip、`codegen-units = 1`、`panic = "abort"`；
   发布版使用 `windows_subsystem = "windows"`，调试版保留 stderr。
 
@@ -34,7 +38,7 @@ CPUI 0.1.4 没有公开窗口句柄、显示器 API、系统托盘、全局热�
 3. 为用户桌面与公共桌面各起一个 `folderwatch`；
 4. 起 `wallpaper::watch`，并按当前窗口尺寸加载壁纸。
 
-之后主循环由 CPUI 驱动；后台线程只通过 `Waker` 唤醒界面。唯一常态轮询是悬停提示：
+之后主循环由 CPUI 驱动；后台线程只通过 `Waker` 唤醒界面。固定节奏读鼠标位置的只有悬停提示：
 `start_hover_watch` 每 40ms 读 `cover::cursor_position()`，在 `relayout` 同步的命中快照上测试，
 停约 450ms 后在轮询线程调 `shell_items::info_tip`（按文件元数据组合类型、大小与修改日期，
 虚拟项给系统说明文字），拿到文本再唤醒绘制；命中变化、移出窗口或进入改名态即清除。位置避让由纯函数
@@ -116,6 +120,7 @@ CPUI 0.1.4 没有公开窗口句柄、显示器 API、系统托盘、全局热�
   桌面空白菜单的「刷新」记录当前剪贴板序号，序号未变化前不提供粘贴。
 - **删除与撤销**：删除走 shell 文件操作并允许进回收站；撤销按原始路径从回收站还原，
   重做重新删除最近一项。批量操作与单项共用同一条 `selected_paths` 链路。
+  改名、删除、撤销 / 重做、粘贴、新建与拖入都在入口检查写开关，关闭时直接返回。
 - **拖入**：CPUI 的拖放落到 `pending_drops`，写开关打开时复制到桌面目录，同名追加序号。
 - **新建文档**：使用内置空白模板生成文本文档、Word、Excel、PowerPoint 文件，不依赖 Office。
 
@@ -206,7 +211,7 @@ CPUI 0.1.4 没有公开窗口句柄、显示器 API、系统托盘、全局热�
 
 设置全部在内存，不读写配置文件：接管开关、写开关、三档图标、排序依据与方向、隐藏文件。
 默认开启接管与写操作、中图标、名称升序、不显示隐藏文件。关闭写开关只拦截改名、删除、
-粘贴、新建与拖入，选中、打开、复制、刷新不受影响。重启恢复默认。
+撤销 / 重做、粘贴、新建与拖入，选中、打开、复制、剪切与刷新不受影响。重启恢复默认。
 唯一持久化设置是开机启动，默认关闭，状态存在当前用户的 Run 项里。
 
 ## 构建、测试与发布
@@ -219,7 +224,8 @@ cargo build --release --offline
 
 单元测试覆盖纯布局、三档常量、排序与文件夹优先、DPI 换算（含 3840×2160 @ 200% 与
 3840×2064 工作区）、壁纸绘制尺寸（16:9 零裁剪、1.6 比例上下裁切、超宽留边）、工作区偏移换算
-（任务栏在上下左右四边的逻辑矩形）、菜单度量（96–240 DPI）、改名辅助、剪贴板去重、回收站元数据等。
+（任务栏在上下左右四边的逻辑矩形）、菜单度量（96–240 DPI）、改名辅助、写开关拦截、剪贴板去重、
+回收站元数据等。
 界面行为用 `PrintWindow(hwnd, memdc, 2)` 抓帧验证；层级必须在 Win+D、切换程序、
 开关菜单后实测；内存用真机静置采样，区分启动解码峰值与静置常驻值。
 
@@ -227,13 +233,14 @@ cargo build --release --offline
 `VS_VERSION_INFO` 写进 exe。托盘按资源 ID 1 加载同一图标，加载失败才退回系统默认图标；
 任务管理器显示名来自 exe 文件名与版本信息中的 `FileDescription`。
 
-发布：`dist/ListDesk/` 放 exe、README、`SHA256SUMS.txt`、`CPUI-LICENSE`、`CPUI-NOTICE`；
+发布：`dist/ListDesk/` 放 exe、README、`SHA256SUMS.txt`、`LICENSE`、`THIRD-PARTY-NOTICES.md`、
+`CPUI-LICENSE`、`CPUI-NOTICE`；
 打包 `dist/ListDesk-x64.zip`；同步根 README 与 dist 副本的产物大小与 SHA-256。
 
 ## 调试
 
-- 层级：`CPUIDESKTOP_COVER_LOG=1`，日志写 `%TEMP%\cpui-desktop-cover.log`。
-- 键盘与剪贴板链路：`%TEMP%\cpui-desktop-actions.log`，只记动作，不记输入文本。
+- 层级：`LISTDESK_COVER_LOG=1`，日志写 `%TEMP%\listdesk-cover.log`。
+- 键盘与剪贴板链路：`%TEMP%\listdesk-actions.log`，只记动作，不记输入文本。
 - 菜单绘制：`LISTDESK_MENU_LOG=1`，日志写 `%TEMP%\listdesk-menu.log`。
 - 代码里 `#![allow(unsafe_code)]` 只开在 Win32 模块；新增 unsafe 尽量收在模块内的小函数，
   用 `// SAFETY:` 说明句柄与缓冲区生命周期。
@@ -242,7 +249,7 @@ cargo build --release --offline
 
 - 只实现主屏，多显示器逐屏绘制、跨屏 DPI 切换未实现。
 - 只有列表视图：没有图标网格、图标拖动、视图切换、「查看」菜单。
-- 只支持 x64；其他 Windows 版本与 ARM64 未验证。
+- 只面向 Windows x64：其他 Windows 版本与 ARM64 未验证；不规划跨平台。
 - 从 Explorer 反向粘贴、`Ctrl+X` 跨目录移动未真机验证。
 - 壁纸跟随链路已实测：Windows 聚焦换图会写 `HKCU\Control Panel\Desktop`（`REG_NOTIFY_CHANGE_LAST_SET`
   命中），`Wallpaper` 值改指向新的 `DesktopSpotlight\Assets\Images\image_N.jpg`，解码源图立即可读。

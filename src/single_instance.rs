@@ -14,7 +14,7 @@ static mut MUTEX: HANDLE = ptr::null_mut();
 /// 返回 true 表示本进程是唯一实例。
 pub fn acquire() -> bool {
     let user = std::env::var_os("USERNAME").unwrap_or_else(|| OsString::from("unknown"));
-    let mut name: Vec<u16> = "Local\\cpui-desktop-".encode_utf16().collect();
+    let mut name: Vec<u16> = "Local\\ListDesk-".encode_utf16().collect();
     name.extend(user.encode_wide());
     name.push(0);
     // SAFETY: 名字以 NUL 结尾；句柄保存在静态变量中，进程存活期间不关闭。

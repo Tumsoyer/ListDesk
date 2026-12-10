@@ -1,6 +1,6 @@
 # AGENTS.md
 
-本文件是 cpui-desktop 的实现约定，放在仓库根以便各类 harness 自动读取，面向在本仓库工作的开发者与 AI 代理。
+本文件是 ListDesk 的实现约定，放在仓库根以便各类 harness 自动读取，面向在本仓库工作的开发者与 AI 代理。
 文档分工固定为三份：本文件管约定，`docs/product.md` 管产品行为与验收，`docs/development.md` 管架构与开发流程。
 根目录 `README.md` 是对外发布说明，不承载实现细节。
 
@@ -10,8 +10,12 @@ Windows x64 上的独立桌面进程。用 CPUI 以纯 CPU 绘制桌面层：壁
 都由本进程绘制；不打开文件管理器窗口，不注册默认文件管理器，不修改 Explorer 的 shell 注册表项。
 覆盖窗口与 Explorer 桌面共存，退出后桌面恢复原样。
 
-产品对外名称是「列桌 ListDesk」。exe 文件名、任务管理器显示名、托盘提示与气泡标题都用它；
-`cpui-desktop` 只作为工程代号保留在 crate 名、内部窗口类名、互斥体名与调试日志中。
+交互以鼠标为主、键盘为辅；产品范围只到日常桌面操作，只针对 Windows 用户，不做跨平台。
+今后改动以更稳定、更无感为目标，不新增功能。
+
+产品的唯一名称是「列表桌面 ListDesk」，中文不简写为「列桌」。工程代号、crate 名、exe 文件名、
+任务管理器显示名、窗口类名、互斥体名、托盘提示与气泡标题都用 ListDesk；仓库与代码里不再出现
+立项时的临时名。
 
 ## 文档规范
 
@@ -44,9 +48,11 @@ Windows x64 上的独立桌面进程。用 CPUI 以纯 CPU 绘制桌面层：壁
 - `src/`：全部实现，模块职责见 `docs/development.md`。开机启动只写当前用户 Run 项，不动系统级位置。
 - `assets/icon/`：ListDesk 图标（ICO/SVG/PNG）与用于嵌入资源的 `listdesk.rc`。
 - `docs/`：`product.md` 与 `development.md` 两份实现文档；本文件在根目录。
+- `tools/`：维护脚本，当前只有生成 `THIRD-PARTY-NOTICES.md` 的声明生成器。
 - `dist/ListDesk/`：便携发布目录（`ListDesk.exe`、`README.md`、`SHA256SUMS.txt`、
-  `CPUI-LICENSE`、`CPUI-NOTICE`）；`dist/ListDesk-x64.zip` 是同样的内容打包。
-- 根目录 `README.md` 发布时复制进 `dist/ListDesk/`，两份保持一致。
+  `LICENSE`、`THIRD-PARTY-NOTICES.md`、`CPUI-LICENSE`、`CPUI-NOTICE`）；
+  `dist/ListDesk-x64.zip` 是同样的内容打包。
+- 根目录 `README.md` 与 `LICENSE` 发布时复制进 `dist/ListDesk/`，两份保持一致。
 
 ## 协作与汇报
 
@@ -89,7 +95,9 @@ cargo build --release --offline
 - 未经明确要求不 push，不改写历史。
 - 发布时按顺序：`check` → `test` → `build --release` → 更新 `dist/ListDesk/ListDesk.exe`、
   `SHA256SUMS.txt` 与 `dist/ListDesk-x64.zip` → 同步根 `README.md` 与 dist 副本（含产物大小与 SHA-256）。
-- 分发包必须保留 CPUI 的 `CPUI-LICENSE` 与 `CPUI-NOTICE`。
+- 分发包必须保留本项目 `LICENSE`、`THIRD-PARTY-NOTICES.md`，以及 CPUI 的 `CPUI-LICENSE` 与 `CPUI-NOTICE`。
+- 依赖增删后重新生成 `THIRD-PARTY-NOTICES.md`（按链接进二进制的组件列出名称、版本、许可证与版权行）。
+  许可证不得引入 copyleft：`LGPL` / `GPL` / `MPL` 等需先确认再决定。
 
 ## 实现红线
 
@@ -121,12 +129,13 @@ cargo build --release --offline
 8. **桌面视图是列表**：不实现图标网格、图标拖动、视图切换或文件搜索；不要为这些预留结构。
 9. **不碰 Explorer**：不结束 `explorer.exe`，不改 shell 注册表项，不注册成默认文件管理器。
 10. **不把第三方扩展拉回菜单**：桌面空白菜单只保留本项目能可靠执行的命令，右键立即弹出是刻意取舍。
-11. **单实例按会话隔离**：互斥体名为 `Local\cpui-desktop-<用户名>`；第二个副本只请求运行中的实例弹气泡，
+11. **单实例按会话隔离**：互斥体名为 `Local\ListDesk-<用户名>`；第二个副本只请求运行中的实例弹气泡，
     然后退出。
+12. **范围只到日常桌面操作**：不为「更全能的工具」增加功能；鼠标为主、键盘为辅。改动只做稳定与无感，不扩功能。
 
 ## 调试
 
-- 层级问题：设 `CPUIDESKTOP_COVER_LOG=1`，日志写到 `%TEMP%\cpui-desktop-cover.log`。
-- 键盘与剪贴板链路：动作日志写到 `%TEMP%\cpui-desktop-actions.log`，只记动作，不记输入文本。
+- 层级问题：设 `LISTDESK_COVER_LOG=1`，日志写到 `%TEMP%\listdesk-cover.log`。
+- 键盘与剪贴板链路：动作日志写到 `%TEMP%\listdesk-actions.log`，只记动作，不记输入文本。
 - 抓帧：按窗口类名与进程 ID 枚举窗口，用 `PrintWindow(hwnd, memdc, 2)` 取图。
 - 内存：真机静置采样专用工作集，区分启动解码峰值与静置常驻值。
