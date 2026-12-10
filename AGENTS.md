@@ -46,7 +46,10 @@ Windows x64 上的独立桌面进程。用 CPUI 以纯 CPU 绘制桌面层：壁
 ## 目录
 
 - `src/`：全部实现，模块职责见 `docs/development.md`。开机启动只写当前用户 Run 项，不动系统级位置。
-- `assets/icon/`：ListDesk 图标（ICO/SVG/PNG）与用于嵌入资源的 `listdesk.rc`。
+- `assets/icon/`：图标与资源。`listdesk.rc` 由 `build.rs` 编译，只引用 `listdesk.ico`；
+  `listdesk.svg` 是该图标的设计源，`listdesk-<尺寸>.png` 是同一套图的逐尺寸导出。
+  只保留在用的图标，新草稿验证完即删，不留在仓库里。
+- `assets/new/`：新建 Office 文档的空白模板，由 `include_bytes!` 嵌入 exe。
 - `docs/`：`product.md` 与 `development.md` 两份实现文档；本文件在根目录。
 - `tools/`：维护脚本，当前只有生成 `THIRD-PARTY-NOTICES.md` 的声明生成器。
 - `dist/ListDesk/`：便携发布目录（`ListDesk.exe`、`README.md`、`SHA256SUMS.txt`、
