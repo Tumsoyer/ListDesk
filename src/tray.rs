@@ -20,18 +20,20 @@ use windows_sys::Win32::Graphics::Gdi::{
     SetWindowRgn, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
+use windows_sys::Win32::UI::HiDpi::{GetDpiForSystem, GetSystemMetricsForDpi};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetCapture;
 use windows_sys::Win32::UI::Shell::{
     NIF_GUID, NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_SETVERSION,
     NIN_SELECT, NOTIFYICONDATAW, NOTIFYICON_VERSION_4, Shell_NotifyIconW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+    CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow,
     DispatchMessageW, FindWindowW, GetClientRect, GetCursorPos, GetForegroundWindow,
     GetMessageW, HICON, HTTRANSPARENT,
-    IDC_ARROW, IDI_APPLICATION, KillTimer, LoadCursorW, LoadIconW, MSG, PostMessageW,
-    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SPI_GETWORKAREA, SW_SHOWNOACTIVATE,
+    IDC_ARROW, IDI_APPLICATION, IMAGE_ICON, KillTimer, LR_DEFAULTCOLOR, LR_SHARED, LoadCursorW,
+    LoadImageW, MSG, PostMessageW,
+    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SM_CXSMICON, SPI_GETWORKAREA,
+    SW_SHOWNOACTIVATE,
     SetForegroundWindow, SetTimer, ShowWindow, SystemParametersInfoW, TPM_NONOTIFY, TPM_RETURNCMD,
     TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY,
     WM_ERASEBKGND, WM_DRAWITEM, WM_MEASUREITEM, WM_NCHITTEST, WM_NULL, WM_PAINT,
@@ -80,6 +82,8 @@ static HIDDEN: OnceLock<Arc<AtomicBool>> = OnceLock::new();
 static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
 /// 托盘线程持有的图标句柄，重试与 Explorer 重启后重新添加时使用。
 static TRAY_ICON: AtomicIsize = AtomicIsize::new(0);
+/// 图标句柄是否来自系统的共享图标；共享图标不能销毁。
+static TRAY_ICON_SHARED: AtomicBool = AtomicBool::new(false);
 /// 当前这一轮重试已经尝试过的次数。
 static TRAY_RETRY: AtomicU32 = AtomicU32::new(0);
 /// 第二个副本通知运行实例用的跨进程消息号。
@@ -449,6 +453,48 @@ fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
 }
 
+/// 托盘图标按系统小图标尺寸加载。
+///
+/// `LoadIconW` 只会挑 ICO 里最接近的一帧（通常是 32px），交给托盘后再由 Explorer
+/// 缩到 16px，小尺寸下笔画糊成一团、图形也显得更小。按 `SM_CXSMICON` 精确取帧，
+/// 显示的就是为这个像素尺寸绘制的那一帧。返回图标与「是否系统共享」标记：
+/// 共享图标由系统管理，不能销毁。加载失败退回共享的系统图标。
+fn load_tray_icon(instance: windows_sys::Win32::Foundation::HINSTANCE) -> (HICON, bool) {
+    // SAFETY: 只读系统指标；`GetSystemMetricsForDpi` 在 Win10 1607 起可用。
+    let size = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForSystem()) };
+    let size = if size > 0 { size } else { 16 };
+    // SAFETY: 资源 ID 以整数形式作名字传入；返回的图标由本函数负责销毁。
+    let icon = unsafe {
+        LoadImageW(
+            instance,
+            ICON_ID as *const u16,
+            IMAGE_ICON,
+            size,
+            size,
+            LR_DEFAULTCOLOR,
+        )
+    };
+    if !icon.is_null() {
+        return (icon as HICON, false);
+    }
+    // SAFETY: IDI_APPLICATION 是系统共享图标，不需要也不允许销毁。
+    let fallback = unsafe {
+        LoadImageW(ptr::null_mut(), IDI_APPLICATION, IMAGE_ICON, size, size, LR_SHARED)
+    };
+    (fallback as HICON, true)
+}
+
+/// 释放 [`load_tray_icon`] 加载的图标；系统共享图标由系统管理，不能销毁。
+fn release_tray_icon(icon: HICON) {
+    if icon.is_null() || TRAY_ICON_SHARED.load(Ordering::Acquire) {
+        return;
+    }
+    // SAFETY: 图标由 LoadImageW 创建，本进程只在退出时销毁一次。
+    unsafe {
+        DestroyIcon(icon);
+    }
+}
+
 fn run() {
     let class_name = wide("cpui-desktop-tray");
     let title = wide("ListDesk");
@@ -486,17 +532,11 @@ fn run() {
         return;
     }
     TRAY_HWND.store(hwnd as isize, Ordering::Release);
-    // SAFETY: 图标随 exe 一起嵌入，资源 ID 固定；加载失败时退回系统默认图标。
-    let icon = unsafe { LoadIconW(instance, ICON_ID as *const u16) };
-    let icon = if icon.is_null() {
-        // SAFETY: IDI_APPLICATION 是系统自带图标；空实例表示共享资源。
-        unsafe { LoadIconW(ptr::null_mut(), IDI_APPLICATION) }
-    } else {
-        icon
-    };
-    TRAY_ICON.store(icon as isize, Ordering::Release);
+    let icon = load_tray_icon(instance);
+    TRAY_ICON.store(icon.0 as isize, Ordering::Release);
+    TRAY_ICON_SHARED.store(icon.1, Ordering::Release);
     let added = try_add_icon(hwnd);
-    log(&format!("add icon={added} icon={icon:?}"));
+    log(&format!("add icon={added} icon={:?}", icon.0));
     if !added {
         // 登录早期 Explorer 可能还没建好托盘：保留消息循环，按节拍重试，
         // 同时等 `TaskbarCreated` 广播，不再像以前那样直接销毁窗口。
@@ -524,7 +564,8 @@ fn run() {
     unsafe {
         Shell_NotifyIconW(NIM_DELETE, &tray_identity(hwnd));
     }
-    TRAY_ICON.store(0, Ordering::Release);
+    let icon = TRAY_ICON.swap(0, Ordering::AcqRel) as HICON;
+    release_tray_icon(icon);
     TRAY_HWND.store(0, Ordering::Release);
 }
 

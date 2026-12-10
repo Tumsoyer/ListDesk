@@ -188,6 +188,10 @@ CPUI 0.1.4 没有公开窗口句柄、显示器 API、系统托盘、全局热�
   `NIN_SELECT` / `NIN_KEYSELECT`、右键是 `WM_CONTEXTMENU`，菜单走同一套 `menu_owner`。
 - 图标添加失败（登录早期 Explorer 还没建好托盘）时保留消息循环，按 2 秒间隔重试；同时
   监听 `TaskbarCreated`，Explorer 重启后重新添加。
+- 托盘图标用 `LoadImageW` 按 `SM_CXSMICON`（配合系统 DPI）精确取帧，不用 `LoadIconW`：
+  后者只挑最接近的一帧（通常是 32px），交给托盘后再由 Explorer 缩到 16px，小尺寸下笔画
+  糊在一起。`listdesk.ico` 的 16/20/24/32 帧为这些像素尺寸单独绘制，图形铺满画布，不靠
+  系统缩放；加载失败才退回共享的系统图标，此时不销毁句柄。
 - 气泡是自绘置顶窗口：不经过 `Shell_NotifyIcon` 的气球，也不等托盘图标就绪，图标加不上时
   照样提示；`HTTRANSPARENT` 鼠标穿透、箭头光标、定时销毁。
 - 二次启动通知：第二个副本按类名找到运行实例的隐藏托盘窗口，投递注册消息，

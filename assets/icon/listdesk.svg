@@ -1,17 +1,17 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
   <title>列桌 ListDesk</title>
   <defs>
-    <clipPath id="clip"><rect x="6" y="8" width="52" height="48" rx="10"/></clipPath>
+    <clipPath id="clip"><rect x="0" y="3" width="64" height="58" rx="11"/></clipPath>
     <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
       <stop offset="0" stop-color="#4A7FB5"/>
       <stop offset="0.84" stop-color="#A3D1F2"/>
     </linearGradient>
   </defs>
   <g clip-path="url(#clip)">
-  <rect x="6" y="8" width="52" height="48" fill="url(#sky)"/>
-  <path d="M6 41 Q44 31 58 46 L58 64 L6 64 Z" transform="matrix(1 -0.105104 0 1 0 3.363336)" fill="#7CBB50"/>
-  <rect x="16" y="17" width="32" height="6" rx="3" fill="#FFFFFF"/>
-  <rect x="16" y="29" width="20" height="6" rx="3" fill="#FFFFFF"/>
-  <rect x="16" y="41" width="27" height="6" rx="3" fill="#FFFFFF"/>
+    <rect x="0" y="3" width="64" height="58" fill="url(#sky)"/>
+    <path d="M0 44 Q35 38 64 52 L64 64 L0 64 Z" fill="#7CBB50"/>
+    <rect x="14" y="14" width="38" height="7" rx="3.5" fill="#FFFFFF"/>
+    <rect x="14" y="27" width="24" height="7" rx="3.5" fill="#FFFFFF"/>
+    <rect x="14" y="41" width="32" height="7" rx="3.5" fill="#FFFFFF"/>
   </g>
 </svg>
