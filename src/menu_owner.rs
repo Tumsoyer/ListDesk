@@ -22,14 +22,14 @@ use windows::Win32::Graphics::GdiPlus::{
     Status, UnitPixel,
 };
 use windows::Win32::Graphics::Gdi::HDC as GdiHdc;
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE,
     DWM_WINDOW_CORNER_PREFERENCE,
 };
 use windows_sys::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontIndirectW, CreateRoundRectRgn,
-    DeleteDC, DeleteObject, GdiFlush, GetDC, GetDCEx, GetPixel, GetSysColor,
+    DeleteDC, DeleteObject, GdiFlush, GetDC, GetDCEx, GetDCOrgEx, GetPixel, GetSysColor,
     GetTextExtentPoint32W, ReleaseDC, SelectObject, SetWindowRgn, WindowFromDC, COLOR_MENU,
     COLOR_MENUTEXT, DCX_CACHE, DCX_WINDOW, DT_LEFT, DT_SINGLELINE, DT_VCENTER, HGDIOBJ, HFONT,
     SRCCOPY,
@@ -1457,11 +1457,31 @@ fn render_row(session: &Session, layout: &MenuLayout, dc: *mut c_void, row: RECT
 }
 
 /// 只重绘一个菜单项所在行，避免悬停时整窗重绘导致高亮与箭头跳动。
-fn render_item(session: &Session, layout: &MenuLayout, dc: *mut c_void, width: i32, id: usize) {
+///
+/// `offset` 是宿主缓冲坐标相对窗口坐标的偏移（Win10 为左上角内缩量，其余通道为 0），
+/// 行矩形先换算到目标 DC 的坐标空间再画。
+fn render_item(
+    session: &Session,
+    layout: &MenuLayout,
+    dc: *mut c_void,
+    width: i32,
+    id: usize,
+    offset: (i32, i32),
+) {
     let Some(row) = row_rect(session, layout, width, id) else {
         return;
     };
-    render_row(session, layout, dc, row, id);
+    render_row(session, layout, dc, shift_rect(&row, offset), id);
+}
+
+/// 把矩形按 DC 坐标系换算：减去宿主缓冲相对窗口左上角的偏移。
+fn shift_rect(row: &RECT, offset: (i32, i32)) -> RECT {
+    RECT {
+        left: row.left - offset.0,
+        top: row.top - offset.1,
+        right: row.right - offset.0,
+        bottom: row.bottom - offset.1,
+    }
 }
 
 /// Win11 支持窗口圆角偏好与边框颜色；Win10 上申请圆角会失败，
@@ -1605,19 +1625,6 @@ fn draw(item: &DRAWITEMSTRUCT) {
         }
         (bound, size_changed, needs_rounding)
     });
-    log(&format!(
-        "draw item={} hwnd={window_isize:#x} window=({},{},{},{}) {width}x{height} item_rect=({},{},{},{}) bound={bound} resized={size_changed} visible={}",
-        item.itemData,
-        window_rect.left,
-        window_rect.top,
-        window_rect.right,
-        window_rect.bottom,
-        item.rcItem.left,
-        item.rcItem.top,
-        item.rcItem.right,
-        item.rcItem.bottom,
-        window_visible(window),
-    ));
     if width <= 0 || height <= 0 {
         // 窗口还没定尺寸：先按 rcItem 画，合图时再按真实尺寸重画。
         SESSION.with(|slot| {
@@ -1633,18 +1640,54 @@ fn draw(item: &DRAWITEMSTRUCT) {
     if needs_rounding {
         apply_native_rounding(window, width, height);
     }
+    // WM_DRAWITEM 给的 DC 往往是菜单窗口的客户区 DC，原点在客户区左上角（窗口左上角内缩
+    // 3px）。按窗口坐标画进去，屏幕上就整体右下偏 3px，直到本模块的整窗合图把这一帧盖掉
+    // ——表现为鼠标移到某项上时文字/箭头“抖”一下，子菜单首帧也像多了一层偏移的遮罩。
+    // 用 GetDCOrgEx 直接量 DC 原点相对窗口左上角的偏移，再把它减掉；量不到或明显不合理
+    // （内存 DC 之类）时按 0 处理，保持整窗合图的结果不变。
+    let offset = {
+        let mut origin = POINT { x: 0, y: 0 };
+        // SAFETY: item.hDC 是本次绘制有效的 DC，只查询原点。
+        if unsafe { GetDCOrgEx(item.hDC, &mut origin) } == 0 {
+            (0, 0)
+        } else {
+            let dx = origin.x - window_rect.left;
+            let dy = origin.y - window_rect.top;
+            if (0..=16).contains(&dx) && (0..=16).contains(&dy) {
+                (dx, dy)
+            } else {
+                (0, 0)
+            }
+        }
+    };
+    log(&format!(
+        "draw item={} origin=({},{}) window=({},{},{},{}) {width}x{height} item_rect=({},{},{},{}) bound={bound} resized={size_changed} visible={}",
+        item.itemData,
+        offset.0,
+        offset.1,
+        window_rect.left,
+        window_rect.top,
+        window_rect.right,
+        window_rect.bottom,
+        item.rcItem.left,
+        item.rcItem.top,
+        item.rcItem.right,
+        item.rcItem.bottom,
+        window_visible(window),
+    ));
     SESSION.with(|slot| {
         let session = slot.borrow();
         if let Some(session) = session.as_ref() {
             if let Some(layout) = session.menus.iter().find(|layout| layout.menu == menu) {
                 // 直接画进系统给的 DC：这是本次绘制唯一有效的目标，
                 // 画到窗口 DC 上会被宿主随后的缓冲拷贝覆盖。
-                render_item(session, layout, item.hDC, width, item.itemData);
+                render_item(session, layout, item.hDC, width, item.itemData, offset);
                 // 子菜单项的线条箭头也在本行内补画，首帧不会留下系统的实心箭头。
                 if let Some(entry) = session.entries.get(item.itemData.saturating_sub(1))
                     && entry.submenu
                     && let Some(row) = row_rect(session, layout, width, item.itemData)
                 {
+                    let row = shift_rect(&row, offset);
                     let content = content_rect(session, layout, item.itemData, entry, &row);
                     draw_submenu_arrow(item.hDC, &content, scale(session.dpi));
                 }
