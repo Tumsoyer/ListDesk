@@ -156,24 +156,54 @@ fn work_area(dpi: u32) -> Option<(f32, f32, f32, f32)> {
     work_area_logical(rect, dpi)
 }
 
-/// 覆盖窗口的 CPUI 选项：铺满主屏工作区，任务栏始终可见。
-/// 用工作区而不是整屏高度，4K 200% 等缩放下最后一行图标才不会落进任务栏。
-/// CPUI 的尺寸与位置都是逻辑像素，系统工作区是物理像素，必须先按 DPI 换算。
-pub fn options() -> cpui::Options {
-    // SAFETY: 只读系统 DPI，无参数。
-    let dpi = unsafe { GetDpiForSystem() };
-    let (x, y, width, height) = work_area(dpi).unwrap_or_else(|| {
-        // 取工作区失败时退回整屏减一行，保持与旧版一致的保守高度。
+/// 主屏工作区在整屏坐标系里的位置（物理像素）：`(left, top, right, bottom)`。
+///
+/// 窗口铺满整屏后，列表要留在工作区内才不会被任务栏遮住。任务栏可能在屏幕任意一边，
+/// 这里统一返回工作区的四边，调用方按它算左上偏移与可用尺寸，不必关心任务栏在哪。
+/// 读取失败时退回整屏。
+pub fn work_area_physical() -> (i32, i32, i32, i32) {
+    let mut rect = RECT::default();
+    // SAFETY: rect 是本栈变量；SPI_GETWORKAREA 只把工作区矩形写入其中。
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            &mut rect as *mut _ as *mut std::ffi::c_void,
+            0,
+        )
+    };
+    if ok == 0 || rect.right <= rect.left || rect.bottom <= rect.top {
         // SAFETY: 只读系统指标，无参数。
         let width = unsafe { GetSystemMetrics(SM_CXSCREEN) };
         // SAFETY: 只读系统指标，无参数。
         let height = unsafe { GetSystemMetrics(SM_CYSCREEN) };
-        let (width, height) = logical_size((width, height), dpi);
-        (0.0, 0.0, width, (height.ceil() - 1.0).max(1.0))
-    });
+        return (0, 0, width, height);
+    }
+    (rect.left, rect.top, rect.right, rect.bottom)
+}
+
+/// 覆盖窗口的 CPUI 选项：铺满整屏，让壁纸完整覆盖且不被任务栏打断。
+///
+/// 任务栏是 `WS_EX_TOPMOST` 窗口，永远压在覆盖层之上，所以铺满整屏也不会遮住它。
+/// 列表另按工作区排版（见 [`work_area_physical`]），最后一行图标不会落进任务栏。
+/// CPUI 的尺寸与位置都是逻辑像素，系统指标是物理像素，必须先按 DPI 换算。
+pub fn options() -> cpui::Options {
+    // SAFETY: 只读系统 DPI，无参数。
+    let dpi = unsafe { GetDpiForSystem() };
+    // SAFETY: 只读系统指标，无参数。
+    let screen_width = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+    // SAFETY: 只读系统指标，无参数。
+    let screen_height = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+    let (width, height) = if screen_width > 0 && screen_height > 0 {
+        logical_size((screen_width, screen_height), dpi)
+    } else {
+        // 取系统指标失败时退回工作区，至少不会出现 0 尺寸窗口。
+        let (_, _, width, height) = work_area(dpi).unwrap_or((0.0, 0.0, 1.0, 1.0));
+        (width, height)
+    };
     cpui::Options::new(COVER_TITLE)
         .size(width.ceil(), height.ceil())
-        .position(x.round() as i32, y.round() as i32)
+        .position(0, 0)
         .resizable(false)
         .decorations(false)
         .transparent(false)
@@ -370,11 +400,40 @@ fn window_above_host(host: HWND) -> HWND {
     unsafe { GetWindow(host, GW_HWNDPREV) }
 }
 
+/// 把覆盖窗口的外框精确校正到整屏矩形。
+///
+/// CPUI 用 `request_inner_size` 设的是客户区，无边框窗口在 192 DPI 下外框仍带约 13px 的
+/// 不可见边框，窗口会落到 `(-13,-13) 3866x2186`：壁纸四边各被裁掉 13px，任务栏一侧还会露出 13px 缝隙。
+/// 这里按物理像素重设外框，保证客户区正好等于屏幕，壁纸才能完整覆盖、四边不外扩。
+fn fit_to_screen(hwnd: HWND) {
+    // SAFETY: 只读系统指标，无参数。
+    let width = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+    // SAFETY: 只读系统指标，无参数。
+    let height = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+    if width <= 0 || height <= 0 {
+        return;
+    }
+    // SAFETY: hwnd 来自当前进程的有效窗口；按物理像素指定位置与大小。
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            0,
+            0,
+            width,
+            height,
+            SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER,
+        );
+    }
+}
+
 /// 把覆盖窗口重新插到桌面宿主之上。由事件钩子和手动「修复桌面层级」调用。
 pub fn reinsert(hwnd: HWND) {
     if REPAIRING.swap(true, Ordering::AcqRel) {
         return;
     }
+    // 先校正外框：CPUI 建窗后外框可能比整屏大，壁纸边缘会被裁掉。
+    fit_to_screen(hwnd);
     let host = desktop_host();
     let after = if host.is_null() {
         HWND_TOP

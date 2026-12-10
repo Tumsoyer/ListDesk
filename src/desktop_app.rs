@@ -121,6 +121,20 @@ fn tip_position(mx: f32, my: f32, width: f32, height: f32, area_w: f32, area_h: 
     (x.clamp(4.0, max_x), y.clamp(4.0, max_y))
 }
 
+/// 壁纸的绘制尺寸：宽度撑满窗口，高度按位图原比例换算。
+///
+/// 这是「以横向为准」：宽度一定等于窗口宽，所以左右不留黑边也不需要横向压缩。
+/// 高度由原比例决定——超出窗口时上下对称裁掉，不足时垂直居中留边；两种情况都不产生形变。
+fn wallpaper_draw_size(bitmap: (u32, u32), window: (f32, f32)) -> (f32, f32) {
+    let (bw, bh) = (bitmap.0 as f32, bitmap.1 as f32);
+    let (ww, wh) = window;
+    if bw <= 0.0 || bh <= 0.0 || ww <= 0.0 || wh <= 0.0 {
+        return (ww.max(0.0), wh.max(0.0));
+    }
+    // 宽度对齐窗口，高度保持原比例；不取 min，避免退回拉伸或压扁。
+    (ww, (bh * ww / bw).max(1.0))
+}
+
 fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
@@ -155,6 +169,8 @@ pub struct DesktopApp {
     /// 首次列表加载推迟到第一帧的 `ui()`：那时窗口已建好、OLE 已初始化，尺寸也已知。
     load_pending: bool,
     window_size: (f32, f32),
+    /// 工作区在窗口内的逻辑矩形 `(x, y, w, h)`：窗口铺满整屏，列表只排在这块里。
+    work_rect: Rect,
     items: Vec<ShellItem>,
     tiles: Vec<layout::Tile>,
     selected: Option<usize>,
@@ -214,6 +230,7 @@ impl DesktopApp {
             stop: Arc::new(AtomicBool::new(false)),
             load_pending: false,
             window_size: (0.0, 0.0),
+            work_rect: Rect::new(0.0, 0.0, 0.0, 0.0),
             items: Vec::new(),
             tiles: Vec::new(),
             selected: None,
@@ -266,13 +283,39 @@ impl DesktopApp {
         }
     }
 
+    /// 按工作区算出列表可用的区域与偏移，并重新排布。
+    ///
+    /// 窗口铺满整屏（壁纸完整），但列表不能进任务栏，所以布局区域取工作区在窗口内的部分。
+    /// 任务栏在上下左右任意一边时，偏移落在对应方向，列数与行数也按可用宽高算。
+    fn sync_work_rect(&mut self) {
+        let scale = cover::dpi_scale();
+        let (left, top, right, bottom) = cover::work_area_physical();
+        // 物理像素换逻辑像素，再夹到窗口范围内，避免整屏尺寸不一致时越界。
+        let x = (left as f32 / scale).max(0.0);
+        let y = (top as f32 / scale).max(0.0);
+        let width = ((right - left) as f32 / scale).min(self.window_size.0 - x).max(0.0);
+        let height = ((bottom - top) as f32 / scale).min(self.window_size.1 - y).max(0.0);
+        let next = if width > 0.0 && height > 0.0 {
+            Rect::new(x, y, width, height)
+        } else {
+            // 读不到工作区时退回整窗，至少不会把列表排成 0 尺寸。
+            Rect::new(0.0, 0.0, self.window_size.0, self.window_size.1)
+        };
+        if next != self.work_rect {
+            self.work_rect = next;
+        }
+    }
+
     fn relayout(&mut self) {
+        self.sync_work_rect();
+        let area = (self.work_rect.w, self.work_rect.h);
+        let origin = (self.work_rect.x, self.work_rect.y);
         let names: Vec<String> = self.items.iter().map(|item| item.name.clone()).collect();
         let tier = self.settings.icon_size;
         let font = tier.font_px();
-        let (tiles, _) = layout::list_layout(
+        let (mut tiles, _) = layout::list_layout(
             &names,
-            self.window_size,
+            area,
             tier.icon_px() as f32,
             tier.row_height(),
             tier.row_gap(),
@@ -285,6 +328,13 @@ impl DesktopApp {
                     .sum()
             },
         );
+        // 布局按 (0,0) 起算，这里整体平移到工作区左上角。
+        if origin != (0.0, 0.0) {
+            for tile in &mut tiles {
+                tile.x += origin.0;
+                tile.y += origin.1;
+            }
+        }
         self.tiles = tiles;
         // 悬停命中用的快照，与 tiles 一一对应。
         let targets = self
@@ -1449,8 +1499,17 @@ impl App for DesktopApp {
         }
         ui.stack().fill().bg(Color::hex(0x000000)).children(|ui| {
             if let Some(wallpaper) = &self.wallpaper {
+                // 以横向为准铺满：宽度撑满整屏，高度按原比例算。
+                // 高度超出窗口时上下对称裁掉，不压缩形变、不留黑边；不足时垂直居中留边。
+                let (bitmap_width, bitmap_height) = wallpaper.size();
+                let (draw_width, draw_height) =
+                    wallpaper_draw_size((bitmap_width, bitmap_height), self.window_size);
+                let offset_x = (self.window_size.0 - draw_width) / 2.0;
+                // 高度超出窗口时这里为负：上下各溢出同样多，由窗口边界裁掉。
+                let offset_y = (self.window_size.1 - draw_height) / 2.0;
                 ui.image(wallpaper)
-                    .size(self.window_size.0, self.window_size.1);
+                    .size(draw_width, draw_height)
+                    .offset(offset_x, offset_y);
             }
             // 声明 IME 才能收到输入法键入/候选提交的字符；也让点击列表时区域获得焦点。
             let area = ui
@@ -1804,6 +1863,44 @@ mod tests {
         // 极小区域：夹在 4px 边距内，不会出现负坐标。
         let (x, y) = tip_position(10.0, 10.0, 400.0, 300.0, 200.0, 150.0);
         assert!(x >= 4.0 && y >= 4.0);
+    }
+
+    #[test]
+    fn wallpaper_width_fills_window_without_distortion() {
+        // 整屏窗口 3840×2160 与 16:9 源图一致：宽度撑满，高度恰好等于窗口，零裁剪。
+        let (w, h) = wallpaper_draw_size((3840, 2160), (3840.0, 2160.0));
+        assert_eq!((w, h), (3840.0, 2160.0));
+        // 1920×1200 (1.6) 撑满 3840 宽后高 2400 > 2160：上下各溢出 120，由窗口裁掉，不压缩。
+        let (w, h) = wallpaper_draw_size((1920, 1200), (3840.0, 2160.0));
+        assert_eq!((w, h), (3840.0, 2400.0));
+        assert!((w / h - 1920.0 / 1200.0).abs() < 0.001, "宽高比必须保持");
+        // 超宽源图撑满后高度不足：仍按原比例，垂直居中留边。
+        let (w, h) = wallpaper_draw_size((3840, 1600), (3840.0, 2160.0));
+        assert_eq!((w, h), (3840.0, 1600.0));
+        // 窗口尺寸未知时不产生非法值。
+        assert_eq!(wallpaper_draw_size((800, 600), (0.0, 0.0)), (0.0, 0.0));
+    }
+
+    #[test]
+    fn work_rect_keeps_list_inside_each_taskbar_edge() {
+        // 四种任务栏位置：工作区左上偏移与可用尺寸都应贴合，列表不会排进任务栏。
+        // 这里直接验证偏移换算：物理像素 / scale，再夹进窗口。
+        let scale = 2.0_f32; // 200%
+        let window = (1920.0_f32, 1080.0_f32);
+        let cases = [
+            // (工作区物理矩形, 期望逻辑矩形)
+            ((0, 0, 3840, 2080), (0.0, 0.0, 1920.0, 1040.0)), // 任务栏在底部
+            ((0, 80, 3840, 2160), (0.0, 40.0, 1920.0, 1040.0)), // 任务栏在顶部
+            ((80, 0, 3840, 2160), (40.0, 0.0, 1880.0, 1080.0)), // 任务栏在左侧
+            ((0, 0, 3760, 2160), (0.0, 0.0, 1880.0, 1080.0)), // 任务栏在右侧
+        ];
+        for ((left, top, right, bottom), expect) in cases {
+            let x = (left as f32 / scale).max(0.0);
+            let y = (top as f32 / scale).max(0.0);
+            let w = (((right - left) as f32) / scale).min(window.0 - x).max(0.0);
+            let h = (((bottom - top) as f32) / scale).min(window.1 - y).max(0.0);
+            assert_eq!((x, y, w, h), expect, "工作区 {left},{top},{right},{bottom}");
+        }
     }
 
     fn app() -> DesktopApp {
