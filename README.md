@@ -74,8 +74,8 @@ Release profile 使用 fat LTO 与 strip。CPUI 为 Apache 2.0，分发包保留
 | 文件 | 值 |
 |---|---|
 | 可执行文件 | `ListDesk.exe` |
-| 大小 | 3,986,944 字节 |
-| SHA-256 | `A0A5D66622CC4A363556F570B6555340EB3230B7C5635BE00448934E1EDF1B1B` |
+| 大小 | 3,989,504 字节 |
+| SHA-256 | `90A73818608DF7621E953B626D66424E7572BF4E6EF4BBFF3FB94548D0A8E11E` |
 
 ## 验证范围
 
