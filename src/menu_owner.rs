@@ -22,17 +22,17 @@ use windows::Win32::Graphics::GdiPlus::{
     Status, UnitPixel,
 };
 use windows::Win32::Graphics::Gdi::HDC as GdiHdc;
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE,
     DWM_WINDOW_CORNER_PREFERENCE,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontIndirectW, CreateRoundRectRgn,
-    DeleteDC, DeleteObject, GdiFlush, GetDC, GetDCEx, GetDCOrgEx, GetPixel, GetSysColor,
-    GetTextExtentPoint32W, ReleaseDC, SelectObject, SetWindowRgn, WindowFromDC, COLOR_MENU,
-    COLOR_MENUTEXT, DCX_CACHE, DCX_WINDOW, DT_LEFT, DT_SINGLELINE, DT_VCENTER, HGDIOBJ, HFONT,
-    SRCCOPY,
+    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontIndirectW, CreateRectRgn,
+    CreateRoundRectRgn, DeleteDC, DeleteObject, GdiFlush, GetClipBox, GetDC, GetDCEx, GetPixel,
+    GetRgnBox, GetSysColor, GetTextExtentPoint32W, GetWindowRgn, PtInRegion,
+    ReleaseDC, SelectObject, SetWindowRgn, WindowFromDC, COLOR_MENU, COLOR_MENUTEXT, DCX_CACHE,
+    DCX_WINDOW, DT_LEFT, DT_SINGLELINE, DT_VCENTER, HGDIOBJ, HFONT, SRCCOPY,
 };
 use windows_sys::Win32::UI::Controls::{
     CloseThemeData, DrawThemeBackground, DrawThemeText, GetThemePartSize, OpenThemeData, HTHEME,
@@ -1064,14 +1064,15 @@ unsafe extern "system" fn menu_window_proc(
         // 缓冲就带着这圈边框（Win10 实测客户端 373x423、窗口 379x429），直到鼠标划进
         // 菜单触发下一轮合图才被盖掉。直接整窗画成菜单主题并跳过原过程，缓冲从第一帧
         // 起就是最终样式。
+        log(&format!("WM_PRINT flags={wparam:#x}"));
         if paint_into(window, wparam as *mut c_void) {
             return 0;
-        }
-    }
+        }    }
     if msg == windows_sys::Win32::UI::WindowsAndMessaging::WM_PRINTCLIENT && wparam != 0 {
         // 菜单宿主用自己的缓冲画首帧：它把缓冲 DC 交给菜单窗口的 WM_PRINTCLIENT，
         // 画完再整块拷到窗口上。这一步排在本模块合图之后，就会把原生底色与边框
         // 盖回来。直接把整窗内容画进它给的 DC，拷上屏幕的就一直是最终样式。
+        log("WM_PRINTCLIENT");
         if paint_into(window, wparam as *mut c_void) {
             return 0;
         }
@@ -1209,6 +1210,75 @@ fn window_visible(window: HWND) -> bool {
     (unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(window) }) != 0
 }
 
+/// 菜单窗口客户区尺寸；仅用于诊断日志。
+fn client_size(window: HWND) -> (i32, i32) {
+    let mut rect = RECT::default();
+    // SAFETY: 只读取窗口客户区。
+    if unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect(window, &mut rect) } == 0 {
+        return (0, 0);
+    }
+    (rect.right - rect.left, rect.bottom - rect.top)
+}
+
+/// `WM_DRAWITEM` 的 DC 坐标原点相对菜单窗口左上角的偏移。
+///
+/// 菜单窗口带 3px 非客户区（窗口 238x186，客户区 232x180）。系统给的绘制 DC 有两种：
+/// - 覆盖整窗的 DC（窗口自己的 DC，Win11 常见）：原点在窗口左上，偏移 (0,0)；
+/// - 只有客户区大小的 DC（宿主缓冲，Win10 常见）：原点在客户区左上，偏移 (3,3)。
+///
+/// 不能用 `GetDCOrgEx` 判断：子菜单窗口在首次绘制时还没定位，窗口矩形还是 (0,0)，
+/// 客户区 DC 的原点同样是 (0,0)，量出来永远是 0 偏移——首帧就整体右下偏 3px，
+/// 直到本模块的整窗合图把它盖掉，看起来正是「多了一层向左上挪的遮罩」。
+/// 这里改为按 DC 的可见范围判断，两种通道都不依赖窗口是否已经定位。
+fn draw_dc_offset(window: HWND, dc: *mut c_void, bounds: &RECT) -> (i32, i32) {
+    let (client_width, client_height) = client_size(window);
+    if client_width <= 0 || client_height <= 0 {
+        return (0, 0);
+    }
+    let mut clip = RECT::default();
+    // SAFETY: dc 来自本次绘制，只查询裁剪区。
+    unsafe {
+        if GetClipBox(dc, &mut clip) == 0 {
+            return (0, 0);
+        }
+    }
+    let window_size = ((bounds.right - bounds.left) as u32, (bounds.bottom - bounds.top) as u32);
+    dc_offset_from_clip(
+        ((clip.right - clip.left) as u32, (clip.bottom - clip.top) as u32),
+        (client_width as u32, client_height as u32),
+        window_size,
+    )
+}
+
+/// 由 DC 裁剪框尺寸、客户区尺寸与窗口尺寸推出绘制偏移（纯函数，便于单测）。
+///
+/// 只有整块客户区大小的 DC 才是客户区坐标；被裁到单项矩形等其它情况仍按窗口坐标画。
+fn dc_offset_from_clip(
+    clip: (u32, u32),
+    client: (u32, u32),
+    window: (u32, u32),
+) -> (i32, i32) {
+    if clip != client {
+        return (0, 0);
+    }
+    // 客户区 DC 的原点在窗口左上内缩的非客户区宽度处，左右、上下各内缩一半差值。
+    let dx = ((window.0.saturating_sub(client.0)) / 2).min(16) as i32;
+    let dy = ((window.1.saturating_sub(client.1)) / 2).min(16) as i32;
+    (dx, dy)
+}
+
+/// 本次绘制 DC 的裁剪框；仅用于诊断日志，用来判断画进去的内容会落在哪块坐标里。
+fn clip_box(dc: *mut c_void) -> (i32, i32, i32, i32) {
+    let mut rect = RECT::default();
+    // SAFETY: dc 是当前绘制消息的有效 DC，只查询裁剪区。
+    let kind = unsafe { windows_sys::Win32::Graphics::Gdi::GetClipBox(dc, &mut rect) };
+    if kind == 0 {
+        (0, 0, 0, 0)
+    } else {
+        (rect.left, rect.top, rect.right, rect.bottom)
+    }
+}
+
 /// 为该菜单窗口排一次延迟合图；最多补 `COMPOSE_MAX_ROUNDS` 轮。
 ///
 /// 窗口还没显示时合图必然失败（高 DPI 下菜单项绘制早于窗口定位、显示，
@@ -1311,6 +1381,18 @@ fn paint_window_to(window: HWND, target: Option<*mut c_void>) -> bool {
             return false;
         }
         if let Some(dc) = target {
+            if tracing() {
+                log(&format!(
+                    "paint_into window=({},{})-({},{}) clip={:?} client={}x{}",
+                    rect.left,
+                    rect.top,
+                    rect.right,
+                    rect.bottom,
+                    clip_box(dc),
+                    client_size(window).0,
+                    client_size(window).1
+                ));
+            }
             draw_full(session, layout, dc, width, height);
             return true;
         }
@@ -1484,6 +1566,44 @@ fn shift_rect(row: &RECT, offset: (i32, i32)) -> RECT {
     }
 }
 
+/// 窗口上是否已经装着覆盖整窗、且左上角确实被裁掉的圆角区域。
+///
+/// 只用外接矩形判断不够：user32 在定位/显示阶段会把区域覆盖成正的直角矩形，
+/// 外接矩形同样覆盖整窗，据此跳过设置就会让菜单变回直角。所以再查一个角点：
+/// 直角矩形包含 (0,0)，圆角区域把该点裁掉了。
+fn rounded_region_present(window: HWND, width: i32, height: i32) -> bool {
+    // SAFETY: 区域句柄由本函数创建，`GetWindowRgn` 成功时由它填充，用完即删。
+    unsafe {
+        let region = CreateRectRgn(0, 0, 1, 1);
+        if region.is_null() {
+            return false;
+        }
+        let present = GetWindowRgn(window, region) != 0;
+        let mut bounds = RECT::default();
+        let boxed = GetRgnBox(region, &mut bounds) != 0;
+        // 直角矩形在左上角包含像素；圆角区域把左上角裁掉，该点不在区域内。
+        let corner_cut = !point_in_region(region, 0, 0);
+        DeleteObject(region as *mut _);
+        present && region_matches(boxed, corner_cut, &bounds, width, height)
+    }
+}
+
+/// 现有区域能否直接沿用：覆盖整窗且左上角确实被裁掉（纯函数，便于单测）。
+fn region_matches(boxed: bool, corner_cut: bool, bounds: &RECT, width: i32, height: i32) -> bool {
+    boxed
+        && corner_cut
+        && bounds.left <= 0
+        && bounds.top <= 0
+        && bounds.right >= width
+        && bounds.bottom >= height
+}
+
+/// 点是否落在给定区域内（GDI 判定，供圆角区域检查使用）。
+fn point_in_region(region: *mut c_void, x: i32, y: i32) -> bool {
+    // SAFETY: region 由调用方保证有效，本函数只读。
+    (unsafe { PtInRegion(region as _, x, y) }) != 0
+}
+
 /// Win11 支持窗口圆角偏好与边框颜色；Win10 上申请圆角会失败，
 /// 这里退回窗口区域裁出同样的圆角，避免 Win10 菜单变成直角。
 fn apply_native_rounding(window: HWND, width: i32, height: i32) {
@@ -1514,6 +1634,14 @@ fn apply_native_rounding(window: HWND, width: i32, height: i32) {
     // SAFETY: 只读窗口 DPI。
     let dpi = unsafe { GetDpiForWindow(window) };
     let diameter = (WINDOW_RADIUS * scale(dpi) * 2.0).round().max(2.0) as i32;
+    // 已有区域且确实是圆角（左上角被裁掉）时不再重设：`SetWindowRgn` 会重算非客户区并把
+    // 窗口重新定位一次，子菜单刚显示时连排几轮合图，每轮重设就让窗口在淡入期间被反复
+    // 重定位，表现为二级菜单刚展开时整体抖一下。user32 在定位/显示阶段可能把区域覆盖成
+    // 直角矩形，所以判据不只看外接矩形，还要确认角点确实被裁掉。
+    if rounded_region_present(window, width, height) {
+        log(&format!("rounding region {width}x{height} dpi={dpi} 已存在，跳过"));
+        return;
+    }
     // SAFETY: 区域在 SetWindowRgn 成功后由系统接管，失败时自行释放。
     unsafe {
         let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, diameter, diameter);
@@ -1640,41 +1768,32 @@ fn draw(item: &DRAWITEMSTRUCT) {
     if needs_rounding {
         apply_native_rounding(window, width, height);
     }
-    // WM_DRAWITEM 给的 DC 往往是菜单窗口的客户区 DC，原点在客户区左上角（窗口左上角内缩
-    // 3px）。按窗口坐标画进去，屏幕上就整体右下偏 3px，直到本模块的整窗合图把这一帧盖掉
-    // ——表现为鼠标移到某项上时文字/箭头“抖”一下，子菜单首帧也像多了一层偏移的遮罩。
-    // 用 GetDCOrgEx 直接量 DC 原点相对窗口左上角的偏移，再把它减掉；量不到或明显不合理
-    // （内存 DC 之类）时按 0 处理，保持整窗合图的结果不变。
-    let offset = {
-        let mut origin = POINT { x: 0, y: 0 };
-        // SAFETY: item.hDC 是本次绘制有效的 DC，只查询原点。
-        if unsafe { GetDCOrgEx(item.hDC, &mut origin) } == 0 {
-            (0, 0)
-        } else {
-            let dx = origin.x - window_rect.left;
-            let dy = origin.y - window_rect.top;
-            if (0..=16).contains(&dx) && (0..=16).contains(&dy) {
-                (dx, dy)
-            } else {
-                (0, 0)
-            }
-        }
-    };
-    log(&format!(
-        "draw item={} origin=({},{}) window=({},{},{},{}) {width}x{height} item_rect=({},{},{},{}) bound={bound} resized={size_changed} visible={}",
-        item.itemData,
-        offset.0,
-        offset.1,
-        window_rect.left,
-        window_rect.top,
-        window_rect.right,
-        window_rect.bottom,
-        item.rcItem.left,
-        item.rcItem.top,
-        item.rcItem.right,
-        item.rcItem.bottom,
-        window_visible(window),
-    ));
+    // WM_DRAWITEM 给的 DC 有两种坐标原点：菜单窗口自己的 DC 以窗口左上为原点；
+    // 宿主建的客户区缓冲 DC 以客户区左上为原点（窗口四周各有 3px 非客户区）。
+    // 一律按窗口坐标画进去时，客户区缓冲那一帧会整体右下偏 3px，直到本模块的整窗合图
+    // 把它盖掉——表现为鼠标移到某项上时文字/箭头“抖”一下，子菜单首帧也像多盖了一层
+    // 向左上挪的遮罩。按 DC 的实际覆盖范围换算出偏移，再把行矩形换算回该 DC 的坐标。
+    let offset = draw_dc_offset(window, item.hDC, &window_rect);
+    if tracing() {
+        log(&format!(
+            "draw item={} clip={:?} rcItem=({},{},{},{}) client={}x{} offset=({},{}) window=({},{},{},{}) {width}x{height} bound={bound} resized={size_changed} visible={}",
+            item.itemData,
+            clip_box(item.hDC),
+            item.rcItem.left,
+            item.rcItem.top,
+            item.rcItem.right,
+            item.rcItem.bottom,
+            client_size(window).0,
+            client_size(window).1,
+            offset.0,
+            offset.1,
+            window_rect.left,
+            window_rect.top,
+            window_rect.right,
+            window_rect.bottom,
+            window_visible(window),
+        ));
+    }
     SESSION.with(|slot| {
         let session = slot.borrow();
         if let Some(session) = session.as_ref() {
@@ -1780,6 +1899,47 @@ mod tests {
         assert_eq!(scale(192), 2.0);
         assert_eq!(scale(240), 2.5);
         assert_eq!(scale(0), 1.0);
+    }
+
+    #[test]
+    fn draw_offset_follows_dc_clip_size() {
+        // 客户区大小的绘制 DC（Win10 宿主缓冲，窗口四周各 3px 非客户区）：
+        // 行矩形整体要左上挪 3px，才能落在客户区坐标里。
+        assert_eq!(dc_offset_from_clip((232, 180), (232, 180), (238, 186)), (3, 3));
+        assert_eq!(dc_offset_from_clip((373, 423), (373, 423), (379, 429)), (3, 3));
+        // 覆盖整窗的 DC（Win11 窗口自己的 DC）本来就是窗口坐标，不换算。
+        assert_eq!(dc_offset_from_clip((238, 186), (232, 180), (238, 186)), (0, 0));
+        // 被裁到单项矩形：不是客户区坐标，仍按窗口坐标画，保持原结果。
+        assert_eq!(dc_offset_from_clip((232, 62), (232, 180), (238, 186)), (0, 0));
+        // 高 DPI 的圆角/阴影让窗口比客户区大约更多时，仍按半边差值换算并封顶。
+        assert_eq!(dc_offset_from_clip((766, 850), (766, 850), (782, 866)), (8, 8));
+        assert_eq!(dc_offset_from_clip((100, 100), (100, 100), (200, 200)), (16, 16));
+        // 窗口反而比客户区小（异常路径）时不产生负偏移。
+        assert_eq!(dc_offset_from_clip((240, 190), (240, 190), (238, 186)), (0, 0));
+    }
+
+    #[test]
+    fn rounding_region_is_reused_only_when_corner_is_cut() {
+        let full = RECT {
+            left: 0,
+            top: 0,
+            right: 238,
+            bottom: 186,
+        };
+        // 圆角区域覆盖整窗且左上角被裁掉：可以沿用，不必重设。
+        assert!(region_matches(true, true, &full, 238, 186));
+        // user32 把区域覆盖成直角矩形：外接矩形同样覆盖整窗，但角点未被裁掉，必须重设。
+        assert!(!region_matches(true, false, &full, 238, 186));
+        // 外接矩形比窗口小（窗口在定位后变大）：必须重设。
+        let smaller = RECT {
+            left: 0,
+            top: 0,
+            right: 232,
+            bottom: 180,
+        };
+        assert!(!region_matches(true, true, &smaller, 238, 186));
+        // 没有区域或者读不到外接矩形。
+        assert!(!region_matches(false, true, &full, 238, 186));
     }
 }
 
