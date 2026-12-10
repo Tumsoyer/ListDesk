@@ -8,6 +8,8 @@
   crate 名是 `listdesk`，用户可见名称统一为「列表桌面 ListDesk」。
 - 绘制与窗口：`cpui 0.1.4`（启用 `jpeg` 特性），纯 CPU 光栅化；其窗口层是 `winit 0.30`，
   无障碍信息走 `accesskit 0.25`，文本分段用 `icu_segmenter`，JPEG 解码用 `zune-jpeg`。
+  CPUI 属于 Rust 新的原生 UI 方向（即时模式、纯 CPU 光栅、不依赖 GPU），本项目把界面整体
+  交给它：`DesktopApp::ui()` 一次调用画出整屏列表，事件循环、绘制与无障碍树都不自己实现。
 - Win32：`windows 0.62` 负责 shell / COM / GDI+ / DWM / UxTheme 等高层接口，`windows-sys 0.61` 负责
   窗口、注册表、线程、输入、剪贴板等底层调用；两者都是微软官方维护的绑定。
 - 图标与版本资源：`embed-resource 3.0` 编译 `assets/icon/listdesk.rc`，无外部资源编译器依赖。

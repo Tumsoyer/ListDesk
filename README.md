@@ -16,8 +16,9 @@
 
 - **Rust 2024 edition**：编译期检查取代运行时约定，发布版开启 fat LTO、单 codegen unit、
   `panic = "abort"`，产物是单个便携 exe，无运行时依赖。
-- **CPUI 0.1.4**（[crates.io](https://crates.io/crates/cpui)）：UI 与绘制框架，建立在本机窗口与
-  光栅化生态之上（winit 0.30、accesskit 0.25），用纯 CPU 绘制整屏，不依赖 GPU 合成。
+- **CPUI 0.1.4**（[crates.io](https://crates.io/crates/cpui)）：本项目的骨架。Rust 生态里
+  新一代的原生 UI 框架，即时模式、纯 CPU 光栅化，建立在本机窗口与无障碍生态之上
+  （winit 0.30、accesskit 0.25），不依赖 GPU 合成。
 - **windows-rs 0.62 与 windows-sys 0.61**：微软官方维护的 Win32 绑定，Shell 命名空间、COM、
   GDI+、DWM、UxTheme、注册表与输入全部走这些官方接口，不自己封装 FFI。
 - **GDI+**：壁纸按目标物理尺寸高质量采样解码，只保留一份位图；**DWM / UxTheme**：
@@ -26,6 +27,10 @@
 
 这些是当前 Windows 桌面开发的主流组合：语言层用 Rust，窗口层用成熟的 winit 生态，
 系统层交给微软官方绑定，本仓库只写业务与少量必要的 Win32 补丁（覆盖层层级、托盘、自绘菜单）。
+
+CPUI 在这套组合里有举足轻重的意义：覆盖窗口、事件循环、整屏绘制、列表视图与无障碍树
+都由它提供，界面本体就是一次 `ui()` 调用；本仓库的 Win32 模块只补它尚未公开的桌面集成能力
+（窗口句柄、层级、托盘、全局热键、单实例互斥）。
 
 ## 运行
 
