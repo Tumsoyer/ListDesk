@@ -21,19 +21,21 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetCapture;
 use windows_sys::Win32::UI::Shell::{
     NIF_GUID, NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_SETVERSION,
     NIN_SELECT, NOTIFYICONDATAW, NOTIFYICON_VERSION_4, Shell_NotifyIconW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, FindWindowW, GetClientRect, GetCursorPos, GetMessageW, HICON, HTTRANSPARENT,
+    DispatchMessageW, FindWindowW, GetClientRect, GetCursorPos, GetForegroundWindow,
+    GetMessageW, HICON, HTTRANSPARENT,
     IDC_ARROW, IDI_APPLICATION, KillTimer, LoadCursorW, LoadIconW, MSG, PostMessageW,
     PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SPI_GETWORKAREA, SW_SHOWNOACTIVATE,
     SetForegroundWindow, SetTimer, ShowWindow, SystemParametersInfoW, TPM_NONOTIFY, TPM_RETURNCMD,
     TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY,
-    WM_ERASEBKGND, WM_LBUTTONUP, WM_DRAWITEM, WM_MEASUREITEM, WM_NCHITTEST, WM_NULL, WM_PAINT,
-    WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WM_ERASEBKGND, WM_DRAWITEM, WM_MEASUREITEM, WM_NCHITTEST, WM_NULL, WM_PAINT,
+    WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 /// 排查托盘时可用 CPUIDESKTOP_TRAY_LOG=1 打开临时日志。
@@ -53,6 +55,8 @@ fn log(message: &str) {
 }
 
 const TRAY_CALLBACK: u32 = WM_APP + 1;
+/// 弹菜单的私有消息：菜单不能在托盘回调里直接弹出。
+const SHOW_MENU: u32 = WM_APP + 2;
 const CMD_REPAIR: usize = 1;
 const CMD_QUIT: usize = 2;
 const CMD_WRITE: usize = 3;
@@ -563,12 +567,28 @@ unsafe extern "system" fn tray_wndproc(
             // v4 回调：lParam 低位是事件，左键换成 NIN_SELECT / NIN_KEYSELECT。
             let event = (lparam as u32) & 0xffff;
             log(&format!("callback event={event:#06x}"));
-            if matches!(
-                event,
-                WM_RBUTTONUP | WM_LBUTTONUP | WM_CONTEXTMENU | NIN_SELECT | NIN_KEYSELECT
-            ) {
-                show_menu(hwnd);
+            // 一次右键会同时收到原始鼠标事件（WM_RBUTTONUP）与 v4 的 WM_CONTEXTMENU
+            // （左键同理：WM_LBUTTONUP 与 NIN_SELECT）。只认 v4 的通知，否则一次右键
+            // 会连弹两个菜单：第二个嵌在第一个 TrackPopupMenu 的模态循环里，点击项只是
+            // 关掉其中一个、拿不到命令号，表现为“菜单怎么点都没反应”。
+            if matches!(event, WM_CONTEXTMENU | NIN_SELECT | NIN_KEYSELECT) {
+                // 菜单不在回调里直接弹：回调是 Explorer 的托盘线程送来的，那一刻菜单
+                // 窗口收不到鼠标点击，表现为菜单弹得出来、点哪一项都没反应（连“退出”
+                // 也不生效）。改成投递私有消息，等回调返回、输入状态归位再弹就正常了。
+                // SAFETY: hwnd 是本线程的消息窗口，投递的私有消息由本过程处理。
+                unsafe {
+                    PostMessageW(hwnd, SHOW_MENU, 0, 0);
+                }
             }
+            0
+        }
+        SHOW_MENU => {
+            let (capture, foreground) = unsafe { (GetCapture(), GetForegroundWindow()) };
+            log(&format!(
+                "show menu capture={:#x} foreground={:#x}",
+                capture as isize, foreground as isize
+            ));
+            show_menu(hwnd);
             0
         }
         WM_TIMER if wparam == TRAY_RETRY_TIMER => {
@@ -605,6 +625,19 @@ unsafe extern "system" fn tray_wndproc(
 }
 
 fn show_menu(hwnd: HWND) {
+    // TrackPopupMenu 的模态循环里还会派发托盘回调（重复通知、用户再次右键图标），
+    // 已经弹着菜单时不再嵌套弹第二个。
+    if MENU_OPEN.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    show_menu_inner(hwnd);
+    MENU_OPEN.store(false, Ordering::Release);
+}
+
+/// 菜单是否正在本线程弹出；防止回调重入。
+static MENU_OPEN: AtomicBool = AtomicBool::new(false);
+
+fn show_menu_inner(hwnd: HWND) {
     // SAFETY: menu 由本函数创建并在返回前销毁。
     let menu = unsafe { CreatePopupMenu() };
     if menu.is_null() {
