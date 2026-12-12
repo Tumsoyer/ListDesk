@@ -25,10 +25,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_SETTINGCHANGE, WM_WINDOWPOSCHANGING, WINDOWPOS, WS_EX_TOPMOST,
     CallWindowProcW, DispatchMessageW, EnumWindows, FindWindowExW, FindWindowW, GetClassNameW,
     GetCursorPos, GetSystemMetrics, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextW,
-    GetWindowThreadProcessId, IsWindow, IsWindowVisible, PeekMessageW, SetPropW,
+    GetWindowThreadProcessId, IsChild, IsWindow, IsWindowVisible, PeekMessageW, SetPropW,
     SetWindowLongPtrW,
     SetWindowPos,
     SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA, SystemParametersInfoW, TranslateMessage,
+    WindowFromPoint,
 };
 
 /// 覆盖窗口标题，同时作为窗口枚举的标识。
@@ -179,6 +180,24 @@ pub fn cursor_position() -> Option<(f32, f32)> {
     }
     let scale = window_dpi_scale(hwnd);
     Some((point.x as f32 / scale, point.y as f32 / scale))
+}
+
+/// 光标是否真的落在覆盖层上：别的窗口压在桌面上时，那块区域不算悬停。
+///
+/// 只管坐标会让「窗口盖着图标的位置」也命中，浮层画在窗口背后看不见，却一直占用重绘。
+pub fn cursor_over_cover() -> bool {
+    let Some(hwnd) = find_cover_window() else {
+        return false;
+    };
+    let mut point = POINT::default();
+    // SAFETY: point 是本栈变量；两个查询都只读窗口状态。
+    unsafe {
+        if GetCursorPos(&mut point) == 0 {
+            return false;
+        }
+        let top = WindowFromPoint(point);
+        !top.is_null() && (top == hwnd || IsChild(hwnd, top) != 0)
+    }
 }
 
 /// 主屏工作区（物理像素）换算成逻辑左上角与尺寸；任务栏已由系统从工作区里排除。

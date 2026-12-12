@@ -158,6 +158,39 @@ fn wallpaper_offset(draw: (f32, f32), screen: (f32, f32), origin: (f32, f32)) ->
     )
 }
 
+/// 提示浮层已显示时是否还要重绘：只有指针真的移动才跟随。
+///
+/// 静止不动却每轮轮询都重绘，会让整屏每 40ms 画一帧，并让整屏呈现缓冲一直常驻。
+fn tip_follows(shown: bool, previous: Option<(f32, f32)>, point: (f32, f32)) -> bool {
+    shown && previous.is_some_and(|previous| previous != point)
+}
+
+/// 光标闪烁的半周期，与绘制侧的相位换算保持一致。
+const BLINK: Duration = Duration::from_millis(530);
+
+/// 改名框静置多久之后停止闪烁。
+///
+/// 每闪一次就要整屏重绘一帧，4K 下那块约 32MB 的呈现缓冲因此一直常驻；静置够久改成常亮，
+/// 帧停下来，缓冲才会被释放。
+const BLINK_IDLE: Duration = Duration::from_secs(5);
+
+/// 光标此刻是否可见：静置够久就常亮，否则按半周期翻转。
+fn caret_visible(elapsed: Duration) -> bool {
+    elapsed >= BLINK_IDLE || elapsed.as_millis() as u64 / BLINK.as_millis() as u64 % 2 == 0
+}
+
+/// 光标下一次翻转还要等多久；静置够久返回 `None`，表示不用再唤醒。
+fn next_blink_wake(elapsed: Duration) -> Option<Duration> {
+    if elapsed >= BLINK_IDLE {
+        return None;
+    }
+    let half = BLINK.as_millis() as u64;
+    let phase = elapsed.as_millis() as u64 % (half * 2);
+    let wait = if phase < half { half - phase } else { half * 2 - phase };
+    // 多等 1ms：睡早了会在没有翻转的时刻白画一帧。
+    Some(Duration::from_millis(wait + 1))
+}
+
 /// 工作区（物理像素）在窗口客户区里的逻辑矩形。
 ///
 /// `origin` 是客户区原点在屏幕上的物理坐标，工作区先减掉它再换算成逻辑像素；
@@ -238,7 +271,8 @@ pub struct DesktopApp {
     rename_caret: usize,
     rename_anchor: usize,
     rename_dragging: bool,
-    rename_epoch: Instant,
+    /// 光标闪烁的相位起点，重命名开始、光标移动都从这里重新计时；闪烁线程也要读它。
+    rename_epoch: Arc<Mutex<Instant>>,
     rename_hit: Option<(Rect, Vec<f32>)>,
     pending_rename_press: Option<(f32, f32)>,
     pending_rename_move: Option<(f32, f32)>,
@@ -301,7 +335,7 @@ impl DesktopApp {
             rename_caret: 0,
             rename_anchor: 0,
             rename_dragging: false,
-            rename_epoch: Instant::now(),
+            rename_epoch: Arc::new(Mutex::new(Instant::now())),
             rename_hit: None,
             pending_rename_press: None,
             pending_rename_move: None,
@@ -585,7 +619,7 @@ impl DesktopApp {
             self.rename_caret = caret;
             self.rename_dragging = false;
             self.rename_last_press = None;
-            self.rename_epoch = Instant::now();
+            self.reset_rename_epoch();
             self.start_blink();
         }
     }
@@ -612,25 +646,43 @@ impl DesktopApp {
         self.refresh();
     }
 
-    /// 光标每 530ms 闪一次；重命名期间由后台线程按需唤醒重绘。
+    /// 光标每 530ms 闪一次；重命名期间由后台线程在翻转时刻唤醒重绘。
+    ///
+    /// 每次唤醒都要重画整帧，按固定短周期轮询会让 4K 桌面每秒白画十几次。
+    /// 静置满 `BLINK_IDLE` 后不再唤醒，光标常亮，帧停下来，呈现缓冲才会被释放。
     fn start_blink(&mut self) {
         let Some(waker) = self.waker.clone() else {
             return;
         };
-        let generation = self
-            .rename_blink
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
-            + 1;
+        let generation = self.rename_blink.fetch_add(1, Ordering::AcqRel) + 1;
         let blink = Arc::clone(&self.rename_blink);
-        std::thread::spawn(move || {
-            loop {
-                std::thread::sleep(std::time::Duration::from_millis(90));
-                if blink.load(std::sync::atomic::Ordering::Acquire) != generation {
-                    return;
-                }
+        let epoch = Arc::clone(&self.rename_epoch);
+        std::thread::spawn(move || loop {
+            // 锁只取相位，读完即放，以免光标移动时被睡着的线程挡住。
+            let elapsed = match epoch.lock() {
+                Ok(at) => at.elapsed(),
+                Err(_) => return,
+            };
+            let wait = match next_blink_wake(elapsed) {
+                Some(wait) => wait,
+                // 静置够久：不再出帧，隔一秒看一眼有没有新输入把相位复位。
+                None => Duration::from_secs(1),
+            };
+            std::thread::sleep(wait);
+            if blink.load(Ordering::Acquire) != generation {
+                return;
+            }
+            if elapsed < BLINK_IDLE {
                 waker.wake();
             }
         });
+    }
+
+    /// 光标闪烁的相位起点：重命名开始、移动光标、编辑都从这里重新计时。
+    fn reset_rename_epoch(&self) {
+        if let Ok(mut at) = self.rename_epoch.lock() {
+            *at = Instant::now();
+        }
     }
 
     fn stop_blink(&mut self) {
@@ -653,7 +705,12 @@ impl DesktopApp {
                     return;
                 }
                 std::thread::sleep(Duration::from_millis(40));
-                let pointer = cover::cursor_position();
+                // 被别的窗口盖住的桌面区域不算悬停：命中不该发生在看不见的地方。
+                let pointer = if cover::cursor_over_cover() {
+                    cover::cursor_position()
+                } else {
+                    None
+                };
                 let mut changed = false;
                 let mut resolve = None;
                 if let Ok(mut state) = hover.lock() {
@@ -670,9 +727,11 @@ impl DesktopApp {
                                 entered = Some(Instant::now());
                                 changed = true;
                             } else {
+                                let previous = state.hover.map(|(_, point)| point);
                                 state.hover = Some((index, point));
-                                if state.shown {
-                                    changed = true; // 已显示时跟随光标
+                                // 浮层只在指针真的移动时跟随；静止时按 40ms 唤醒会让整屏一直重画。
+                                if tip_follows(state.shown, previous, point) {
+                                    changed = true;
                                 }
                             }
                             if !state.shown
@@ -773,7 +832,7 @@ impl DesktopApp {
         let caret = start + text.chars().count();
         self.rename_caret = caret;
         self.rename_anchor = caret;
-        self.rename_epoch = Instant::now();
+        self.reset_rename_epoch();
     }
 
     fn rename_delete(&mut self, name: &mut String, forward: bool) {
@@ -793,7 +852,7 @@ impl DesktopApp {
         name.replace_range(start_byte..end_byte, "");
         self.rename_caret = start;
         self.rename_anchor = start;
-        self.rename_epoch = Instant::now();
+        self.reset_rename_epoch();
     }
 
     fn rename_move(&mut self, name: &str, key: Key, shift: bool) {
@@ -826,7 +885,7 @@ impl DesktopApp {
         if !shift {
             self.rename_anchor = caret;
         }
-        self.rename_epoch = Instant::now();
+        self.reset_rename_epoch();
     }
 
     /// 把横坐标映射到最近的字符边界；拖选时允许越出输入框，按两端收敛。
@@ -1232,7 +1291,7 @@ impl DesktopApp {
                 self.rename_dragging = true;
                 self.rename_last_press = Some((point.0, point.1, now));
             }
-            self.rename_epoch = Instant::now();
+            self.reset_rename_epoch();
             self.want_focus = true;
             self.last_click = None;
         }
@@ -1241,7 +1300,7 @@ impl DesktopApp {
                 && let Some(caret) = self.rename_index_at(point.0)
             {
                 self.rename_caret = caret;
-                self.rename_epoch = Instant::now();
+                self.reset_rename_epoch();
             }
             if self.pending_rename_release {
                 self.rename_dragging = false;
@@ -1256,7 +1315,7 @@ impl DesktopApp {
                 // 点在重命名框中：像原生输入框一样定位光标，不提交也不重选图标。
                 self.rename_caret = caret;
                 self.rename_anchor = caret;
-                self.rename_epoch = Instant::now();
+                self.reset_rename_epoch();
                 self.want_focus = true;
                 self.last_click = None;
             } else {
@@ -1368,7 +1427,7 @@ impl DesktopApp {
                     Key::SelectAll => {
                         self.rename_anchor = 0;
                         self.rename_caret = name.chars().count();
-                        self.rename_epoch = Instant::now();
+                        self.reset_rename_epoch();
                     }
                     _ => {}
                 }
@@ -1708,6 +1767,7 @@ impl App for DesktopApp {
                     .offset(offset_x, offset_y);
             }
             // 声明 IME 才能收到输入法键入/候选提交的字符；也让点击列表时区域获得焦点。
+            // 保持常开：关掉再开会破坏搜狗的组字与候选，且无法卸载其常驻堆，接受这份开销。
             let area = ui
                 .custom_area(RENAME_TAG, Sizing::FILL, Sizing::FILL)
                 .ime()
@@ -1912,8 +1972,14 @@ impl App for DesktopApp {
                     );
                 }
                 draw_segment(frame, caret, name_len, preedit_x + preedit_width);
-                // 光标与原生一致：1 物理像素竖线，约 530ms 闪一次，操作后立即显示。
-                if self.rename_epoch.elapsed().as_millis() / 530 % 2 == 0 {
+                // 光标与原生一致：1 物理像素竖线，约 530ms 闪一次，操作后立即显示；
+                // 静置 5 秒后常亮，好让整屏呈现缓冲随帧停下来一起释放。
+                let visible = self
+                    .rename_epoch
+                    .lock()
+                    .map(|at| caret_visible(at.elapsed()))
+                    .unwrap_or(true);
+                if visible {
                     let scale = frame.scale();
                     let caret_left = ((preedit_x + preedit_width) * scale).round() / scale;
                     frame.rect(
@@ -2057,6 +2123,60 @@ impl Drop for DesktopApp {
 mod tests {
     use super::*;
     use cpui::{Context, Offscreen, Theme};
+
+    #[test]
+    fn blink_wakes_only_at_the_flip() {
+        // 前 530ms 显示、后 530ms 隐藏；唤醒必须落在翻转之后，避免白画一帧。
+        assert_eq!(
+            next_blink_wake(Duration::from_millis(0)),
+            Some(Duration::from_millis(531))
+        );
+        assert_eq!(
+            next_blink_wake(Duration::from_millis(529)),
+            Some(Duration::from_millis(2))
+        );
+        assert_eq!(
+            next_blink_wake(Duration::from_millis(530)),
+            Some(Duration::from_millis(531))
+        );
+        assert_eq!(
+            next_blink_wake(Duration::from_millis(1059)),
+            Some(Duration::from_millis(2))
+        );
+        assert_eq!(
+            next_blink_wake(Duration::from_millis(1060)),
+            Some(Duration::from_millis(531))
+        );
+        // 静置够久就不再唤醒，否则整屏每秒白画两帧、呈现缓冲一直常驻。
+        assert_eq!(next_blink_wake(BLINK_IDLE), None);
+        assert_eq!(next_blink_wake(BLINK_IDLE + Duration::from_secs(30)), None);
+    }
+
+    #[test]
+    fn caret_goes_steady_after_a_pause() {
+        // 闪烁阶段按半周期翻转；静置够久改成常亮，任何相位都不再隐藏。
+        assert!(caret_visible(Duration::from_millis(0)));
+        assert!(!caret_visible(Duration::from_millis(600)));
+        assert!(caret_visible(Duration::from_millis(1100)));
+        assert!(caret_visible(BLINK_IDLE));
+        // 常亮之后不管落在原相位的哪一半都可见。
+        let mut elapsed = BLINK_IDLE;
+        while elapsed < BLINK_IDLE + Duration::from_millis(2000) {
+            assert!(caret_visible(elapsed));
+            elapsed += Duration::from_millis(53);
+        }
+    }
+
+    #[test]
+    fn tip_redraws_only_when_the_pointer_moves() {
+        // 已显示时指针没动就不重绘：否则每 40ms 重画整屏，整屏缓冲一直常驻。
+        assert!(!tip_follows(true, Some((10.0, 20.0)), (10.0, 20.0)));
+        assert!(tip_follows(true, Some((10.0, 20.0)), (11.0, 20.0)));
+        assert!(tip_follows(true, Some((10.0, 20.0)), (10.0, 21.0)));
+        // 还没显示时首次显示由浮层自己的状态变化触发，不走这条跟随路径。
+        assert!(!tip_follows(false, Some((10.0, 20.0)), (11.0, 20.0)));
+        assert!(!tip_follows(true, None, (11.0, 20.0)));
+    }
 
     #[test]
     fn hit_test_matches_item_bounds() {
@@ -2394,7 +2514,7 @@ mod tests {
         let mut app = app();
         app.select_only(Some(0));
         app.start_rename();
-        app.rename_epoch = Instant::now();
+        app.rename_epoch = Arc::new(Mutex::new(Instant::now()));
 
         let mut target = Offscreen::new(420.0, 300.0, 1.0).unwrap();
         let mut ctx = Context::new(Theme::dark());
@@ -2421,7 +2541,8 @@ mod tests {
         let caret_on = dark_count_column(&target, caret_x, caret_top, caret_bottom);
 
         // 半个周期后光标隐藏，选区仍在；同一列暗像素应减少。
-        app.rename_epoch = Instant::now() - std::time::Duration::from_millis(600);
+        app.rename_epoch =
+            Arc::new(Mutex::new(Instant::now() - std::time::Duration::from_millis(600)));
         target.invalidate();
         ctx.frame(&mut target, &mut app);
         let caret_off = dark_count_column(&target, caret_x, caret_top, caret_bottom);
