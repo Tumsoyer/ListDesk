@@ -22,7 +22,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GWL_EXSTYLE, GW_HWNDNEXT, GW_HWNDPREV, HWND_TOP, MSG, OBJID_WINDOW, PM_REMOVE, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
     WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_DRAWITEM, WM_MEASUREITEM,
-    WM_WINDOWPOSCHANGING, WINDOWPOS, WS_EX_TOPMOST,
+    WM_SETTINGCHANGE, WM_WINDOWPOSCHANGING, WINDOWPOS, WS_EX_TOPMOST,
     CallWindowProcW, DispatchMessageW, EnumWindows, FindWindowExW, FindWindowW, GetClassNameW,
     GetCursorPos, GetSystemMetrics, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextW,
     GetWindowThreadProcessId, IsWindow, IsWindowVisible, PeekMessageW, SetPropW,
@@ -101,6 +101,51 @@ fn logical_size(physical: (i32, i32), dpi: u32) -> (f32, f32) {
     (physical.0 as f32 / scale, physical.1 as f32 / scale)
 }
 
+/// 主屏在物理像素下的尺寸。
+///
+/// 读到的值不会小于工作区：工作区是屏幕的一部分，比它还小说明拿到的是缩放后的逻辑值，
+/// 此时退回工作区尺寸（工作区来自 `SPI_GETWORKAREA`，已是物理像素）。
+pub fn screen_size_physical() -> (i32, i32) {
+    // SAFETY: 只读系统指标，无参数。
+    let width = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+    // SAFETY: 只读系统指标，无参数。
+    let height = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+    let (left, top, right, bottom) = work_area_physical();
+    let (work_width, work_height) = (right - left, bottom - top);
+    if width < work_width || height < work_height {
+        log(&format!(
+            "screen_size_physical {width}x{height} below work area {work_width}x{work_height}, using work area"
+        ));
+        return (work_width.max(1), work_height.max(1));
+    }
+    (width.max(1), height.max(1))
+}
+
+/// 主屏在 CPUI 逻辑像素下的尺寸：壁纸按整屏坐标绘制时用它算绘制尺寸。
+pub fn screen_size_logical() -> (f32, f32) {
+    // SAFETY: 只读系统 DPI，无参数。
+    let dpi = unsafe { GetDpiForSystem() };
+    logical_size(screen_size_physical(), dpi)
+}
+
+/// 覆盖窗口客户区左上角在屏幕上的物理坐标。
+///
+/// 窗口铺在工作区上，客户区原点已经不是屏幕原点：壁纸按整屏坐标绘制、列表按工作区排版，
+/// 都要先减掉这个原点。取不到窗口时退回屏幕原点。
+pub fn client_origin_physical() -> (i32, i32) {
+    let Some(hwnd) = find_cover_window() else {
+        return (0, 0);
+    };
+    let mut point = POINT { x: 0, y: 0 };
+    // SAFETY: hwnd 是本进程有效窗口，point 是本栈变量。
+    unsafe {
+        if ClientToScreen(hwnd, &mut point) == 0 {
+            return (0, 0);
+        }
+    }
+    (point.x, point.y)
+}
+
 /// 把窗口客户区的逻辑坐标换算成屏幕物理坐标，用于原生菜单与键盘菜单位置。
 pub fn logical_to_screen(hwnd: HWND, x: f32, y: f32) -> (i32, i32) {
     let scale = if hwnd.is_null() {
@@ -172,7 +217,7 @@ fn work_area(dpi: u32) -> Option<(f32, f32, f32, f32)> {
 
 /// 主屏工作区在整屏坐标系里的位置（物理像素）：`(left, top, right, bottom)`。
 ///
-/// 窗口铺满整屏后，列表要留在工作区内才不会被任务栏遮住。任务栏可能在屏幕任意一边，
+/// 覆盖窗口按它定位，列表也按它排版，任务栏不会遮住最后一行。任务栏可能在屏幕任意一边，
 /// 这里统一返回工作区的四边，调用方按它算左上偏移与可用尺寸，不必关心任务栏在哪。
 /// 读取失败时退回整屏。
 pub fn work_area_physical() -> (i32, i32, i32, i32) {
@@ -196,28 +241,26 @@ pub fn work_area_physical() -> (i32, i32, i32, i32) {
     (rect.left, rect.top, rect.right, rect.bottom)
 }
 
-/// 覆盖窗口的 CPUI 选项：铺满整屏，让壁纸完整覆盖且不被任务栏打断。
+/// 覆盖窗口的 CPUI 选项：铺满工作区，任务栏所在的一侧由系统从工作区里排除。
 ///
-/// 任务栏是 `WS_EX_TOPMOST` 窗口，永远压在覆盖层之上，所以铺满整屏也不会遮住它。
-/// 列表另按工作区排版（见 [`work_area_physical`]），最后一行图标不会落进任务栏。
+/// 窗口不再盖住任务栏，任务栏即使在结构上也不可能被覆盖层挡住，不必再靠看门狗抢一帧。
+/// 自动隐藏打开时工作区就是整屏，窗口随之变回整屏，那种情形仍由任务栏让位看门狗兜住。
+/// 壁纸按整屏坐标绘制、由窗口裁剪（见 `DesktopApp` 的绘制处），所以任务栏一侧只是少画一截，
+/// 画面不会跟着窗口位移。
 /// CPUI 的尺寸与位置都是逻辑像素，系统指标是物理像素，必须先按 DPI 换算。
 pub fn options() -> cpui::Options {
     // SAFETY: 只读系统 DPI，无参数。
     let dpi = unsafe { GetDpiForSystem() };
-    // SAFETY: 只读系统指标，无参数。
-    let screen_width = unsafe { GetSystemMetrics(SM_CXSCREEN) };
-    // SAFETY: 只读系统指标，无参数。
-    let screen_height = unsafe { GetSystemMetrics(SM_CYSCREEN) };
-    let (width, height) = if screen_width > 0 && screen_height > 0 {
-        logical_size((screen_width, screen_height), dpi)
-    } else {
-        // 取系统指标失败时退回工作区，至少不会出现 0 尺寸窗口。
-        let (_, _, width, height) = work_area(dpi).unwrap_or((0.0, 0.0, 1.0, 1.0));
-        (width, height)
-    };
+    let (x, y, width, height) = work_area(dpi).unwrap_or_else(|| {
+        // 读不到工作区时退回整屏，至少不会出现 0 尺寸窗口。
+        let (screen_width, screen_height) = screen_size_physical();
+        let (width, height) = logical_size((screen_width.max(1), screen_height.max(1)), dpi);
+        (0.0, 0.0, width, height)
+    });
     cpui::Options::new(COVER_TITLE)
+        // 尺寸向上取整、位置向下取整：宁可在任务栏一侧多铺不到 1 逻辑像素，也不留缝。
         .size(width.ceil(), height.ceil())
-        .position(0, 0)
+        .position(x.floor(), y.floor())
         .resizable(false)
         .decorations(false)
         .transparent(false)
@@ -468,7 +511,7 @@ fn window_above_within(start: HWND, target: HWND) -> bool {
     })
 }
 
-/// 任务栏被压到覆盖层下面时返回 true；此时整屏不透明的覆盖层会把它整条挡住。
+/// 任务栏被压到覆盖层下面时返回 true；此时不透明的覆盖层会把它整条挡住。
 ///
 /// 降级的一瞬间 Explorer 把任务栏插在桌面宿主正上方，正好落在覆盖层正下方，
 /// 从覆盖层向下走几步就能遇到它。上限之外的窗口本来就被别的窗口挡着，不必再追。
@@ -483,19 +526,55 @@ fn tray_hidden_behind(hwnd: HWND) -> bool {
     })
 }
 
+/// 覆盖层与任务栏矩形是否相交；不相交时看门狗整段跳过。
+///
+/// 只在 `attach_and_watch` 的每秒自检里算一次：任务栏挪边、自动隐藏开关都由它反映，
+/// 看门狗线程本身每 2ms 只读这个标志，不做窗口矩形查询。
+static TRAY_OVERLAP: AtomicBool = AtomicBool::new(false);
+
+/// 两个矩形是否有公共像素；只是相邻（底边相接）不算相交。
+fn rects_overlap(a: RECT, b: RECT) -> bool {
+    a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
+}
+
+/// 覆盖层是否与任务栏有像素重叠。
+///
+/// 覆盖层铺满工作区、任务栏占着工作区之外的那一条，两者只是相邻，这时覆盖层不可能挡住
+/// 任务栏，看门狗可以整段跳过。自动隐藏打开时工作区等于整屏，两者必然重叠，看门狗照常工作。
+/// 读不到矩形时按「重叠」处理，宁可多看几眼也不要漏掉遮挡。
+fn cover_overlaps_tray(hwnd: HWND) -> bool {
+    let tray = taskbar_window();
+    if tray.is_null() || tray == hwnd {
+        return false;
+    }
+    let mut cover = RECT::default();
+    let mut bar = RECT::default();
+    // SAFETY: 两个矩形都是本栈变量；句柄分别是本进程窗口与任务栏。
+    unsafe {
+        if GetWindowRect(hwnd, &mut cover) == 0 || GetWindowRect(tray, &mut bar) == 0 {
+            return true;
+        }
+    }
+    rects_overlap(cover, bar)
+}
+
 /// 任务栏让位看门狗。
 ///
 /// Explorer 会临时把任务栏降级并插到桌面宿主正上方，那里正是覆盖层所在的槽位：
-/// 整屏不透明的覆盖层于是把任务栏整条挡住，用户看到任务栏「闪」一下。
+/// 不透明的覆盖层于是把任务栏整条挡住，用户看到任务栏「闪」一下。
 /// 事件钩子和主循环共用同一个消息泵，重排期间会被拖住几十毫秒，轮询会漏掉这段窗口；
 /// 这里用独立线程每 2ms 比对一次 z-order，赶在下一帧合成前把覆盖层让到任务栏下方。
+///
+/// 覆盖层与任务栏不相交时（窗口只铺工作区、任务栏在它外面）本来就不可能挡住任务栏，
+/// 线程降到 20ms 只做存在性检查，省下每秒几百次 z-order 遍历。
 fn spawn_tray_watchdog(stop: Arc<AtomicBool>, hwnd: HWND) {
     // HWND 是指针，不能直接跨线程移动；按句柄数值传过去，线程内再还原。
     let raw = hwnd as isize;
     thread::spawn(move || {
         let hwnd = raw as HWND;
         while !stop.load(Ordering::Acquire) {
-            if tray_hidden_behind(hwnd) {
+            let needed = TRAY_OVERLAP.load(Ordering::Acquire);
+            if needed && tray_hidden_behind(hwnd) {
                 log("tray watchdog reinsert");
                 // SAFETY: hwnd 是本进程有效窗口；只改 z-order，不激活、不移动、不缩放。
                 unsafe {
@@ -510,7 +589,7 @@ fn spawn_tray_watchdog(stop: Arc<AtomicBool>, hwnd: HWND) {
                     );
                 }
             }
-            thread::sleep(Duration::from_millis(2));
+            thread::sleep(Duration::from_millis(if needed { 2 } else { 20 }));
         }
     });
 }
@@ -518,7 +597,7 @@ fn spawn_tray_watchdog(stop: Arc<AtomicBool>, hwnd: HWND) {
 /// 覆盖层该插到哪个窗口下方。
 ///
 /// 默认紧贴桌面宿主上方；任务栏被 Explorer 降级（不再是置顶窗口）并落在宿主附近时，
-/// 改插到任务栏下方：整屏覆盖层不透明，排在任务栏之上就会把任务栏整条挡住。
+/// 改插到任务栏下方：覆盖层不透明，排在任务栏之上就会把任务栏整条挡住。
 fn insert_after(hwnd: HWND) -> HWND {
     let host = desktop_host();
     if host.is_null() {
@@ -534,8 +613,8 @@ fn insert_after(hwnd: HWND) -> HWND {
 
 /// Explorer 判定「全屏应用」时读的窗口属性名。
 ///
-/// 覆盖层铺满整屏，若不声明，Shell 会在它被激活时按全屏应用处理：撤掉任务栏的
-/// `WS_EX_TOPMOST` 并把任务栏排到覆盖层下方，任务栏被整屏覆盖层挡住，几百毫秒后才恢复。
+/// 自动隐藏时覆盖层铺满整屏，若不声明，Shell 会在它被激活时按全屏应用处理：撤掉任务栏的
+/// `WS_EX_TOPMOST` 并把任务栏排到覆盖层下方，任务栏被覆盖层挡住，几百毫秒后才恢复。
 /// `NonRudeHWND` 让 Shell 跳过该窗口的全屏自动判定，任务栏因此不会被降级。
 const NON_RUDE_PROP: &str = "NonRudeHWND";
 
@@ -555,17 +634,15 @@ fn mark_non_rude(hwnd: HWND) {
     log(&format!("mark_non_rude hwnd={hwnd:?} ok={ok}"));
 }
 
-/// 把覆盖窗口的外框精确校正到整屏矩形。
+/// 把覆盖窗口的外框精确校正到工作区矩形。
 ///
 /// CPUI 用 `request_inner_size` 设的是客户区，无边框窗口在 192 DPI 下外框仍带约 13px 的
-/// 不可见边框，窗口会落到 `(-13,-13) 3866x2186`：壁纸四边各被裁掉 13px，任务栏一侧还会露出 13px 缝隙。
-/// 这里按物理像素重设外框，保证客户区正好等于屏幕，壁纸才能完整覆盖、四边不外扩。
-/// 外框已经正好铺满时直接返回：校正会随事件反复调用，不能每次都整窗重排。
-fn fit_to_screen(hwnd: HWND) {
-    // SAFETY: 只读系统指标，无参数。
-    let width = unsafe { GetSystemMetrics(SM_CXSCREEN) };
-    // SAFETY: 只读系统指标，无参数。
-    let height = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+/// 不可见边框，窗口会落到工作区之外：壁纸边缘被裁掉、任务栏一侧还会露出缝隙。
+/// 这里按物理像素重设外框，保证客户区正好等于工作区，壁纸才能完整覆盖、四边不外扩。
+/// 外框已经正好贴合时直接返回：校正会随事件反复调用，不能每次都整窗重排。
+fn fit_to_work_area(hwnd: HWND) {
+    let (left, top, right, bottom) = work_area_physical();
+    let (width, height) = (right - left, bottom - top);
     if width <= 0 || height <= 0 {
         return;
     }
@@ -573,10 +650,10 @@ fn fit_to_screen(hwnd: HWND) {
     // SAFETY: current 是本栈变量，GetWindowRect 只写回外框。
     let ok = unsafe { GetWindowRect(hwnd, &mut current) };
     if ok != 0
-        && current.left == 0
-        && current.top == 0
-        && current.right == width
-        && current.bottom == height
+        && current.left == left
+        && current.top == top
+        && current.right == right
+        && current.bottom == bottom
     {
         return;
     }
@@ -585,27 +662,31 @@ fn fit_to_screen(hwnd: HWND) {
         SetWindowPos(
             hwnd,
             std::ptr::null_mut(),
-            0,
-            0,
+            left,
+            top,
             width,
             height,
             SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER,
         );
     }
+    log(&format!(
+        "fit_to_work_area from=({},{},{},{}) to=({left},{top},{right},{bottom})",
+        current.left, current.top, current.right, current.bottom
+    ));
 }
 
 /// 把覆盖窗口重新插到应处的位置。由事件钩子和手动「修复桌面层级」调用。
 ///
-/// 外框已经正确时 `fit_to_screen` 不动窗口，这里只做一次 z-order 调整，可以随事件反复调用。
+/// 外框已经正确时 `fit_to_work_area` 不动窗口，这里只做一次 z-order 调整，可以随事件反复调用。
 pub fn reinsert(hwnd: HWND) {
     if REPAIRING.swap(true, Ordering::AcqRel) {
         return;
     }
-    // 先校正外框：CPUI 建窗后外框可能比整屏大，壁纸边缘会被裁掉。
-    fit_to_screen(hwnd);
+    // 先校正外框：CPUI 建窗后外框可能比工作区大，壁纸边缘会被裁掉。
+    fit_to_work_area(hwnd);
     let tray = taskbar_window();
     let after = insert_after(hwnd);
-    // 已经在目标位置时不要再动：整屏窗口每做一次 z-order 变更都会让桌面整体重新合成。
+    // 已经在目标位置时不要再动：覆盖层每做一次 z-order 变更都会让桌面整体重新合成。
     // 判定按「目标位置」算，不用 `GetWindow(after, GW_HWNDNEXT)`：目标可能是置顶窗口，
     // 那时覆盖层只能落到非置顶层顶端，和它的直接下方不是同一个位置，会变成每秒重排一次。
     let placed = if after == hwnd {
@@ -659,6 +740,11 @@ unsafe extern "system" fn cover_wndproc(
                 pos.hwndInsertAfter = after;
             }
         }
+    }
+    // 任务栏挪边、改高度、开关自动隐藏都会广播 WM_SETTINGCHANGE：工作区随之变化，
+    // 外框要立刻跟过去，不必等到下一秒的自检。
+    if umsg == WM_SETTINGCHANGE {
+        NEEDS_REINSERT.store(true, Ordering::Release);
     }
     let original = ORIGINAL_WNDPROC.load(Ordering::Acquire);
     // SAFETY: original 来自安装时的 GetWindowLongPtrW，参数原样来自系统回调。
@@ -784,6 +870,8 @@ pub fn attach_and_watch(stop: Arc<AtomicBool>, waker: cpui::Waker) {
     let mut checked = std::time::Instant::now();
     // Explorer 调整任务栏 z-order 不会给本进程发事件，交给独立的看门狗线程盯着，
     // 不能放在这个循环里：重排期间本线程会被消息泵拖住，正好漏掉任务栏被挡住的那几十毫秒。
+    // 覆盖层只铺工作区时它与任务栏不相交，看门狗可以按 20ms 待命；标志由下面的每秒自检刷新。
+    TRAY_OVERLAP.store(cover_overlaps_tray(hwnd), Ordering::Release);
     spawn_tray_watchdog(Arc::clone(&stop), hwnd);
     while !stop.load(Ordering::Acquire) {
         // 合并窗口从第一个事件起算，之后连续到来的事件不再顺延：任务栏隐藏/恢复这类
@@ -800,6 +888,8 @@ pub fn attach_and_watch(stop: Arc<AtomicBool>, waker: cpui::Waker) {
         if checked.elapsed() >= Duration::from_secs(1) {
             reinsert(hwnd);
             refresh_ready(hwnd, &waker, &mut ready, &mut confirm);
+            // 外框刚校正过，这时算「与任务栏是否相交」最准。
+            TRAY_OVERLAP.store(cover_overlaps_tray(hwnd), Ordering::Release);
             checked = std::time::Instant::now();
         }
         // 接管成功后稍后再唤醒一次，覆盖 Win10 上首帧呈现与层级校正的时序差异。
@@ -872,6 +962,59 @@ mod tests {
         let (w, h) = logical_size((2560, 1440), 144);
         assert!((w - 1706.6667).abs() < 0.01);
         assert!((h - 960.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn cover_and_tray_rects_only_touch_at_the_taskbar_edge() {
+        let bottom = RECT {
+            left: 0,
+            top: 0,
+            right: 3840,
+            bottom: 2080,
+        };
+        // 任务栏在底部：底边相接，没有公共像素，看门狗可以待命。
+        let tray_bottom = RECT {
+            left: 0,
+            top: 2080,
+            right: 3840,
+            bottom: 2160,
+        };
+        assert!(!rects_overlap(bottom, tray_bottom));
+        // 自动隐藏：工作区等于整屏，任务栏那条压在覆盖层上，必须盯着。
+        let full = RECT {
+            left: 0,
+            top: 0,
+            right: 3840,
+            bottom: 2160,
+        };
+        let tray_hidden = RECT {
+            left: 0,
+            top: 2158,
+            right: 3840,
+            bottom: 2256,
+        };
+        assert!(rects_overlap(full, tray_hidden));
+        // 任务栏在左侧，覆盖层从 80 起：同样只是相邻。
+        let left = RECT {
+            left: 80,
+            top: 0,
+            right: 3840,
+            bottom: 2160,
+        };
+        let tray_left = RECT {
+            left: 0,
+            top: 0,
+            right: 80,
+            bottom: 2160,
+        };
+        assert!(!rects_overlap(left, tray_left));
+        let tray_left_in = RECT {
+            left: 0,
+            top: 0,
+            right: 96,
+            bottom: 2160,
+        };
+        assert!(rects_overlap(left, tray_left_in));
     }
 
     #[test]

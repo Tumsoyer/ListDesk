@@ -112,19 +112,23 @@ cargo build --release --offline
    是把窗口放到 `insert_after` 下方，方向不能反。
 3. **覆盖层不透明，壁纸自己画**：CPUI 的 `transparent` 走 layered window，与窗口子类行为不能假设；
    壁纸取 `HKCU\Control Panel\Desktop` 的 `Wallpaper`，回退 `TranscodedWallpaper`，只读不写。
-4. **壁纸按绘制尺寸解码**：解码时就缩放到窗口的物理像素尺寸（`min(原图, floor(逻辑尺寸 × DPI))`），
+4. **壁纸按绘制尺寸解码**：解码时就缩放到主屏物理像素尺寸（`min(原图, screen_size_physical)`），
    避免 CPUI 为「绘制尺寸小于位图」常驻一份缩小副本；GDI+ 失败才回退 CPUI 的全尺寸解码。
-   绘制时宽度撑满窗口、高度按原比例换算（`wallpaper_draw_size`）：超出窗口的上下部分对称裁掉，
-   不足时垂直居中留边，两种情况都保持宽高比，不压缩形变。
+   解码目标跟着绘制尺寸走，窗口只铺工作区，按窗口尺寸解码会把图压扁。
+   绘制时宽度撑满屏幕、高度按原比例换算（`wallpaper_draw_size`）：超出屏幕的上下部分对称裁掉，
+   不足时垂直居中留边，两种情况都保持宽高比，不压缩形变；偏移由 `wallpaper_offset` 减掉
+   屏幕原点在客户区里的位置，任务栏那一侧交给窗口边界裁掉。
 5. **右键菜单用 `TrackPopupMenu` + 自绘项**：命令集由本项目维护，`menu_owner` 处理
    `WM_MEASUREITEM` / `WM_DRAWITEM`。不要换回 `IContextMenu`：桌面项「重命名」会依赖不存在的视图，
    空白菜单会同步加载第三方 Shell 扩展、右键后转圈；也不要用 CPUI 的 `ContextMenu` 替代。
    自绘只画当前行，整窗合图必须在 `WM_DRAWITEM` 之外做（宿主可能已把 DC 裁剪到该项矩形），
    否则 Win10 上首次弹出会只剩底色、鼠标划进去才出文字。
 6. **坐标先分清逻辑与物理**：CPUI 用逻辑像素，系统指标与鼠标位置是物理像素。
-   覆盖窗口按整屏物理尺寸换逻辑尺寸后铺满（`cover::options`），`reinsert` 再用
-   `fit_to_screen` 按物理像素把外框校正回整屏；列表只排在工作区里（`cover::work_area_physical`
-   → `DesktopApp::sync_work_rect`），任务栏在任意一边都不遮挡最后一行。
+   覆盖窗口按主屏工作区（`cover::options`）铺满，`reinsert` 再用 `fit_to_work_area`
+   按物理像素把外框校正回工作区；任务栏占着工作区之外那一条，结构上盖不到它。
+   列表只排在工作区里（`cover::work_area_physical` → `DesktopApp::sync_work_rect`），
+   壁纸按整屏坐标绘制、由窗口边界裁掉任务栏一侧，所以 `self.window_size` 只是窗口大小，
+   屏幕尺寸一律走 `cover::screen_size_logical` / `screen_size_physical`。
    回退鼠标坐标按窗口 DPI 换算；菜单用 `ClientToScreen`。
    菜单行高、宽度、字号、分隔线按窗口所在显示器 DPI 同比缩放，行高基准是实测 22px。
 7. **设置只在内存**：不读写任何配置文件；开关全部放在托盘菜单与桌面右键菜单，重启恢复默认。

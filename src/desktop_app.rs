@@ -121,18 +121,53 @@ fn tip_position(mx: f32, my: f32, width: f32, height: f32, area_w: f32, area_h: 
     (x.clamp(4.0, max_x), y.clamp(4.0, max_y))
 }
 
-/// 壁纸的绘制尺寸：宽度撑满窗口，高度按位图原比例换算。
+/// 壁纸的绘制尺寸：宽度撑满整屏，高度按位图原比例换算。
 ///
-/// 这是「以横向为准」：宽度一定等于窗口宽，所以左右不留黑边也不需要横向压缩。
-/// 高度由原比例决定——超出窗口时上下对称裁掉，不足时垂直居中留边；两种情况都不产生形变。
-fn wallpaper_draw_size(bitmap: (u32, u32), window: (f32, f32)) -> (f32, f32) {
+/// 这是「以横向为准」：宽度一定等于屏幕宽，所以左右不留黑边也不需要横向压缩。
+/// 高度由原比例决定——超出屏幕时上下对称裁掉，不足时垂直居中留边；两种情况都不产生形变。
+/// 窗口只铺工作区，任务栏那一侧由窗口边界裁掉，绘制尺寸仍按整屏算。
+fn wallpaper_draw_size(bitmap: (u32, u32), screen: (f32, f32)) -> (f32, f32) {
     let (bw, bh) = (bitmap.0 as f32, bitmap.1 as f32);
-    let (ww, wh) = window;
-    if bw <= 0.0 || bh <= 0.0 || ww <= 0.0 || wh <= 0.0 {
-        return (ww.max(0.0), wh.max(0.0));
+    let (sw, sh) = screen;
+    if bw <= 0.0 || bh <= 0.0 || sw <= 0.0 || sh <= 0.0 {
+        return (sw.max(0.0), sh.max(0.0));
     }
-    // 宽度对齐窗口，高度保持原比例；不取 min，避免退回拉伸或压扁。
-    (ww, (bh * ww / bw).max(1.0))
+    // 宽度对齐屏幕，高度保持原比例；不取 min，避免退回拉伸或压扁。
+    (sw, (bh * sw / bw).max(1.0))
+}
+
+/// 壁纸在窗口客户区里的绘制偏移：先按整屏居中，再把屏幕原点换算到客户区。
+///
+/// 窗口只铺工作区，客户区原点通常不在屏幕原点上（任务栏在左/上时偏几十像素），
+/// 减掉 `origin` 之后壁纸仍按整屏坐标落位，被窗口边界裁掉多出来的部分，画面不位移。
+fn wallpaper_offset(draw: (f32, f32), screen: (f32, f32), origin: (f32, f32)) -> (f32, f32) {
+    (
+        (screen.0 - draw.0) / 2.0 + origin.0,
+        (screen.1 - draw.1) / 2.0 + origin.1,
+    )
+}
+
+/// 工作区（物理像素）在窗口客户区里的逻辑矩形。
+///
+/// `origin` 是客户区原点在屏幕上的物理坐标，工作区先减掉它再换算成逻辑像素；
+/// 结果夹进窗口范围，窗口尺寸与工作区不一致时也不会越界。
+fn work_rect_in_window(
+    work: (i32, i32, i32, i32),
+    origin: (i32, i32),
+    window: (f32, f32),
+    scale: f32,
+) -> Rect {
+    let (left, top, right, bottom) = work;
+    let x = ((left - origin.0) as f32 / scale).max(0.0);
+    let y = ((top - origin.1) as f32 / scale).max(0.0);
+    let width = ((right - left) as f32 / scale).min(window.0 - x).max(0.0);
+    let height = ((bottom - top) as f32 / scale).min(window.1 - y).max(0.0);
+    if width > 0.0 && height > 0.0 {
+        Rect::new(x, y, width, height)
+    } else {
+        // 读不到工作区时退回整窗，至少不会把列表排成 0 尺寸。
+        Rect::new(0.0, 0.0, window.0, window.1)
+    }
 }
 
 fn is_word_char(c: char) -> bool {
@@ -169,7 +204,11 @@ pub struct DesktopApp {
     /// 首次列表加载推迟到第一帧的 `ui()`：那时窗口已建好、OLE 已初始化，尺寸也已知。
     load_pending: bool,
     window_size: (f32, f32),
-    /// 工作区在窗口内的逻辑矩形 `(x, y, w, h)`：窗口铺满整屏，列表只排在这块里。
+    /// 主屏在逻辑像素下的尺寸。壁纸按整屏坐标绘制，窗口只铺工作区，两者不能混用。
+    screen_size: (f32, f32),
+    /// 屏幕原点在窗口客户区里的逻辑坐标（通常是负值）：壁纸按整屏坐标绘制时减掉它。
+    screen_origin: (f32, f32),
+    /// 工作区在窗口内的逻辑矩形 `(x, y, w, h)`：窗口铺满工作区，列表只排在这块里。
     work_rect: Rect,
     items: Vec<ShellItem>,
     tiles: Vec<layout::Tile>,
@@ -230,6 +269,8 @@ impl DesktopApp {
             stop: Arc::new(AtomicBool::new(false)),
             load_pending: false,
             window_size: (0.0, 0.0),
+            screen_size: (0.0, 0.0),
+            screen_origin: (0.0, 0.0),
             work_rect: Rect::new(0.0, 0.0, 0.0, 0.0),
             items: Vec::new(),
             tiles: Vec::new(),
@@ -285,25 +326,33 @@ impl DesktopApp {
 
     /// 按工作区算出列表可用的区域与偏移，并重新排布。
     ///
-    /// 窗口铺满整屏（壁纸完整），但列表不能进任务栏，所以布局区域取工作区在窗口内的部分。
-    /// 任务栏在上下左右任意一边时，偏移落在对应方向，列数与行数也按可用宽高算。
+    /// 窗口铺满工作区，列表就排在工作区落在窗口内的那一块；客户区原点不再是屏幕原点，
+    /// 所以工作区要先减掉它。任务栏在上下左右任意一边时，这块区域的位置随之变化，
+    /// 列数与行数也按可用宽高算。
     fn sync_work_rect(&mut self) {
         let scale = cover::dpi_scale();
-        let (left, top, right, bottom) = cover::work_area_physical();
-        // 物理像素换逻辑像素，再夹到窗口范围内，避免整屏尺寸不一致时越界。
-        let x = (left as f32 / scale).max(0.0);
-        let y = (top as f32 / scale).max(0.0);
-        let width = ((right - left) as f32 / scale).min(self.window_size.0 - x).max(0.0);
-        let height = ((bottom - top) as f32 / scale).min(self.window_size.1 - y).max(0.0);
-        let next = if width > 0.0 && height > 0.0 {
-            Rect::new(x, y, width, height)
-        } else {
-            // 读不到工作区时退回整窗，至少不会把列表排成 0 尺寸。
-            Rect::new(0.0, 0.0, self.window_size.0, self.window_size.1)
-        };
+        let origin = self.sync_screen_origin();
+        let next = work_rect_in_window(
+            cover::work_area_physical(),
+            origin,
+            self.window_size,
+            scale,
+        );
         if next != self.work_rect {
             self.work_rect = next;
         }
+    }
+
+    /// 刷新屏幕尺寸与「屏幕原点在客户区里的位置」，返回客户区原点的物理坐标。
+    ///
+    /// 窗口可能只挪位置、尺寸不变（任务栏从底部换到顶部、从左边换到右边都是如此），
+    /// 那种情况不会触发 `relayout`，所以原点要单独按帧更新，壁纸才不会被画偏。
+    fn sync_screen_origin(&mut self) -> (i32, i32) {
+        let scale = cover::dpi_scale();
+        let origin = cover::client_origin_physical();
+        self.screen_size = cover::screen_size_logical();
+        self.screen_origin = (-(origin.0 as f32) / scale, -(origin.1 as f32) / scale);
+        origin
     }
 
     fn relayout(&mut self) {
@@ -377,19 +426,15 @@ impl DesktopApp {
         self.relayout();
     }
 
-    /// 壁纸按窗口的物理绘制尺寸解码，CPUI 就不会再为它常驻一份缩小的副本。
+    /// 壁纸按整屏物理尺寸解码，CPUI 就不会再为它常驻一份缩小的副本。
+    /// 解码目标是整屏而不是窗口：窗口只铺工作区，按窗口尺寸解码会把图压扁，再按整屏比例画就走形。
     /// 窗口尺寸未知（首帧 ui 还没运行）时先不加载，等尺寸确定后再取。
     fn load_wallpaper(&mut self) {
         if self.window_size.0 <= 0.0 || self.window_size.1 <= 0.0 {
             return;
         }
-        let scale = cover::dpi_scale();
-        // 向下取整：CPUI 按四舍五入计算绘制尺寸，这里宁可少一像素，
-        // 保证绘制尺寸不小于位图尺寸，不会触发副本。
-        let target = (
-            (self.window_size.0 * scale).floor().max(1.0) as u32,
-            (self.window_size.1 * scale).floor().max(1.0) as u32,
-        );
+        let (width, height) = cover::screen_size_physical();
+        let target = (width.max(1) as u32, height.max(1) as u32);
         self.wallpaper = wallpaper::load(Some(target));
     }
 
@@ -1503,14 +1548,18 @@ impl App for DesktopApp {
         }
         ui.stack().fill().bg(Color::hex(0x000000)).children(|ui| {
             if let Some(wallpaper) = &self.wallpaper {
-                // 以横向为准铺满：宽度撑满整屏，高度按原比例算。
-                // 高度超出窗口时上下对称裁掉，不压缩形变、不留黑边；不足时垂直居中留边。
+                // 按整屏坐标画：宽度撑满屏幕，高度按原比例算。
+                // 高度超出屏幕时上下对称裁掉，不压缩形变、不留黑边；不足时垂直居中留边。
+                // 窗口只铺工作区，任务栏那一侧由窗口边界裁掉，画面不跟着窗口位移。
                 let (bitmap_width, bitmap_height) = wallpaper.size();
                 let (draw_width, draw_height) =
-                    wallpaper_draw_size((bitmap_width, bitmap_height), self.window_size);
-                let offset_x = (self.window_size.0 - draw_width) / 2.0;
-                // 高度超出窗口时这里为负：上下各溢出同样多，由窗口边界裁掉。
-                let offset_y = (self.window_size.1 - draw_height) / 2.0;
+                    wallpaper_draw_size((bitmap_width, bitmap_height), self.screen_size);
+                // 高度超出屏幕时偏移为负：上下各溢出同样多，由窗口边界裁掉。
+                let (offset_x, offset_y) = wallpaper_offset(
+                    (draw_width, draw_height),
+                    self.screen_size,
+                    self.screen_origin,
+                );
                 ui.image(wallpaper)
                     .size(draw_width, draw_height)
                     .offset(offset_x, offset_y);
@@ -1761,6 +1810,8 @@ impl App for DesktopApp {
             cover::reinsert(hwnd);
         }
         self.notified = false;
+        // 窗口可能只挪位置不变尺寸（任务栏换边常常如此），屏幕原点按帧刷新，壁纸才不会画偏。
+        self.sync_screen_origin();
         let just_opened = !self.started && self.settings.takeover;
         if just_opened {
             self.started = true;
@@ -1870,41 +1921,61 @@ mod tests {
     }
 
     #[test]
-    fn wallpaper_width_fills_window_without_distortion() {
-        // 整屏窗口 3840×2160 与 16:9 源图一致：宽度撑满，高度恰好等于窗口，零裁剪。
-        let (w, h) = wallpaper_draw_size((3840, 2160), (3840.0, 2160.0));
-        assert_eq!((w, h), (3840.0, 2160.0));
-        // 1920×1200 (1.6) 撑满 3840 宽后高 2400 > 2160：上下各溢出 120，由窗口裁掉，不压缩。
-        let (w, h) = wallpaper_draw_size((1920, 1200), (3840.0, 2160.0));
-        assert_eq!((w, h), (3840.0, 2400.0));
+    fn wallpaper_width_fills_screen_without_distortion() {
+        // 16:9 源图与 1920×1080 屏幕一致：宽度撑满，高度恰好等于屏幕，零裁剪。
+        let (w, h) = wallpaper_draw_size((3840, 2160), (1920.0, 1080.0));
+        assert_eq!((w, h), (1920.0, 1080.0));
+        // 1920×1200 (1.6) 撑满 1920 宽后高 1200 > 1080：上下各溢出 60，由窗口裁掉，不压缩。
+        let (w, h) = wallpaper_draw_size((1920, 1200), (1920.0, 1080.0));
+        assert_eq!((w, h), (1920.0, 1200.0));
         assert!((w / h - 1920.0 / 1200.0).abs() < 0.001, "宽高比必须保持");
         // 超宽源图撑满后高度不足：仍按原比例，垂直居中留边。
-        let (w, h) = wallpaper_draw_size((3840, 1600), (3840.0, 2160.0));
-        assert_eq!((w, h), (3840.0, 1600.0));
-        // 窗口尺寸未知时不产生非法值。
+        let (w, h) = wallpaper_draw_size((3840, 1600), (1920.0, 1080.0));
+        assert_eq!((w, h), (1920.0, 800.0));
+        // 屏幕尺寸未知时不产生非法值。
         assert_eq!(wallpaper_draw_size((800, 600), (0.0, 0.0)), (0.0, 0.0));
     }
 
     #[test]
-    fn work_rect_keeps_list_inside_each_taskbar_edge() {
-        // 四种任务栏位置：工作区左上偏移与可用尺寸都应贴合，列表不会排进任务栏。
-        // 这里直接验证偏移换算：物理像素 / scale，再夹进窗口。
+    fn wallpaper_is_drawn_at_screen_coordinates() {
+        let screen = (1920.0, 1080.0);
+        let draw = wallpaper_draw_size((3840, 2160), screen);
+        // 任务栏在底部：客户区原点就是屏幕原点，壁纸从 (0,0) 起画。
+        assert_eq!(wallpaper_offset(draw, screen, (0.0, 0.0)), (0.0, 0.0));
+        // 任务栏在左侧：客户区从屏幕 x=48 起，壁纸仍按屏幕坐标画，左边一截由窗口裁掉。
+        assert_eq!(wallpaper_offset(draw, screen, (-48.0, 0.0)), (-48.0, 0.0));
+        // 任务栏在顶部：纵向同理。
+        assert_eq!(wallpaper_offset(draw, screen, (0.0, -40.0)), (0.0, -40.0));
+        // 源图比屏幕高：上下对称溢出，窗口裁掉多出来的部分。
+        let tall = wallpaper_draw_size((1920, 1200), screen);
+        assert_eq!(wallpaper_offset(tall, screen, (0.0, 0.0)), (0.0, -60.0));
+    }
+
+    #[test]
+    fn work_rect_covers_the_window_at_each_taskbar_edge() {
+        // 窗口铺在工作区上：四种任务栏位置下工作区都正好等于窗口，列表从 (0,0) 起排。
         let scale = 2.0_f32; // 200%
-        let window = (1920.0_f32, 1080.0_f32);
         let cases = [
-            // (工作区物理矩形, 期望逻辑矩形)
-            ((0, 0, 3840, 2080), (0.0, 0.0, 1920.0, 1040.0)), // 任务栏在底部
-            ((0, 80, 3840, 2160), (0.0, 40.0, 1920.0, 1040.0)), // 任务栏在顶部
-            ((80, 0, 3840, 2160), (40.0, 0.0, 1880.0, 1080.0)), // 任务栏在左侧
-            ((0, 0, 3760, 2160), (0.0, 0.0, 1880.0, 1080.0)), // 任务栏在右侧
+            // (工作区物理矩形, 客户区原点, 窗口逻辑尺寸, 期望逻辑矩形)
+            ((0, 0, 3840, 2080), (0, 0), (1920.0, 1040.0)), // 任务栏在底部
+            ((0, 80, 3840, 2160), (0, 80), (1920.0, 1040.0)), // 任务栏在顶部
+            ((80, 0, 3840, 2160), (80, 0), (1880.0, 1080.0)), // 任务栏在左侧
+            ((0, 0, 3760, 2160), (0, 0), (1880.0, 1080.0)), // 任务栏在右侧
         ];
-        for ((left, top, right, bottom), expect) in cases {
-            let x = (left as f32 / scale).max(0.0);
-            let y = (top as f32 / scale).max(0.0);
-            let w = (((right - left) as f32) / scale).min(window.0 - x).max(0.0);
-            let h = (((bottom - top) as f32) / scale).min(window.1 - y).max(0.0);
-            assert_eq!((x, y, w, h), expect, "工作区 {left},{top},{right},{bottom}");
+        for (work, origin, window) in cases {
+            let rect = work_rect_in_window(work, origin, window, scale);
+            assert_eq!(
+                (rect.x, rect.y, rect.w, rect.h),
+                (0.0, 0.0, window.0, window.1),
+                "工作区 {work:?}"
+            );
         }
+        // 外框还没校正到工作区（仍是整屏）时按实际偏移排，列表同样不会进任务栏。
+        let rect = work_rect_in_window((0, 80, 3840, 2160), (0, 0), (1920.0, 1080.0), scale);
+        assert_eq!((rect.x, rect.y, rect.w, rect.h), (0.0, 40.0, 1920.0, 1040.0));
+        // 工作区读不到时退回整窗，不会排成 0 尺寸。
+        let rect = work_rect_in_window((0, 0, 0, 0), (0, 0), (1920.0, 1080.0), scale);
+        assert_eq!((rect.x, rect.y, rect.w, rect.h), (0.0, 0.0, 1920.0, 1080.0));
     }
 
     fn app() -> DesktopApp {
