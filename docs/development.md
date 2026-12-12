@@ -98,14 +98,17 @@ CPUI 0.1.4 没有公开窗口句柄、显示器 API、系统托盘、全局热�
   只置位 `NEEDS_REINSERT`，由钩子线程合并后执行 `reinsert`；另有一秒级自检兜底。
   合并窗口从第一个事件起算，之后到来的事件不再顺延：任务栏隐藏与恢复会连发几十毫秒的
   z-order 事件，顺延式合并会把校正一直往后推，直到动画结束才动。
-- **任务栏让位检查**：Explorer 调整任务栏自身的 z-order 不给本进程发事件
-  （实测整个开合开始菜单过程只收到一次 `EVENT_OBJECT_REORDER`），钩子线程每 10ms 读一次
-  任务栏的扩展样式（句柄缓存，Explorer 重启后由 `IsWindow` 检出再查），只在任务栏已降级时
-  沿 z-order 链往上找覆盖层，找到就 `reinsert` 让它让到任务栏下方。
-  桌面单击这条路径不会触发降级，这里只是覆盖 Explorer 自己的降级时机。
+- **任务栏让位检查**：Explorer 调整任务栏自身的 z-order 不给本进程发事件，而且它降级任务栏时
+  就把任务栏插在桌面宿主正上方——正好是覆盖层所在的槽位，整屏不透明的覆盖层会把它整条挡住。
+  事件钩子与主循环共用同一个消息泵，重排期间会被拖住几十毫秒，所以这项检查放在独立线程
+  `spawn_tray_watchdog` 里：每 2ms 读一次任务栏扩展样式（句柄缓存，Explorer 重启后由 `IsWindow`
+  检出再查），只在任务栏已降级时从覆盖层往下按上限找它，找到就 `SetWindowPos` 让到任务栏下方。
+  余下的延迟是 `SetWindowPos` 等界面线程放行的一帧时间，实测遮挡稳定在一帧左右。
 - **外框校正只在必要时**：`fit_to_screen` 先比对当前外框，已经正好铺满整屏就直接返回；
   `reinsert` 在已经就位时也不调 `SetWindowPos`，因此它可以被上面的高频检查反复调用，
-  不会引起整窗重排。
+  不会引起整窗重排。「已就位」按目标位置判定：目标是任务栏时看它下方紧邻窗口是不是覆盖层，
+  目标是桌面宿主时看宿主上方紧邻窗口是不是覆盖层。不能统一用「插入目标的直接下方」，
+  因为插入目标可能是置顶窗口，覆盖层只能落到非置顶层顶端，会变成每秒重排一次。
 - **坐标**：CPUI 用逻辑像素，系统指标与鼠标位置是物理像素。
   `cover::dpi_scale()` / `window_dpi_scale()` 读取 DPI；`logical_to_screen` 用 `ClientToScreen`
   转物理；`cursor_position` 用 `GetCursorPos` + `ScreenToClient` 转回逻辑。
@@ -261,7 +264,7 @@ cargo build --release --offline
 ## 调试
 
 - 层级：`LISTDESK_COVER_LOG=1`，日志写 `%TEMP%\listdesk-cover.log`，每行带毫秒时间戳，
-  记录接管、`NonRudeHWND` 设置、每次 `reinsert` 的插入目标与任务栏让位检查的命中。
+  记录接管、`NonRudeHWND` 设置、每次 `reinsert` 的插入目标与任务栏看门狗的让位记录。
 - 键盘与剪贴板链路：`%TEMP%\listdesk-actions.log`，只记动作，不记输入文本。
 - 菜单绘制：`LISTDESK_MENU_LOG=1`，日志写 `%TEMP%\listdesk-menu.log`。
 - 代码里 `#![allow(unsafe_code)]` 只开在 Win32 模块；新增 unsafe 尽量收在模块内的小函数，

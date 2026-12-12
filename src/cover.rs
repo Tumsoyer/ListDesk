@@ -37,6 +37,9 @@ pub const COVER_TITLE: &str = "ListDesk";
 /// 任务栏被降级时排在桌面宿主附近，往上找它的步数上限。
 const TRAY_SCAN_LIMIT: usize = 32;
 
+/// 任务栏被压到覆盖层下面时，从覆盖层往下找它的步数上限。
+const TRAY_DROP_LIMIT: usize = 12;
+
 /// 找到的覆盖窗口句柄；命中后直接复用，避免每个输入帧都枚举全部顶层窗口。
 static COVER_HWND: AtomicIsize = AtomicIsize::new(0);
 
@@ -465,15 +468,51 @@ fn window_above_within(start: HWND, target: HWND) -> bool {
     })
 }
 
-/// 任务栏被 Explorer 降级、且覆盖层正排在它上方时返回 true。
+/// 任务栏被压到覆盖层下面时返回 true；此时整屏不透明的覆盖层会把它整条挡住。
 ///
-/// 任务栏置顶时读一次扩展样式就返回，只有它被降级才去比较 z-order，代价可以忽略。
-fn cover_above_demoted_taskbar(hwnd: HWND) -> bool {
+/// 降级的一瞬间 Explorer 把任务栏插在桌面宿主正上方，正好落在覆盖层正下方，
+/// 从覆盖层向下走几步就能遇到它。上限之外的窗口本来就被别的窗口挡着，不必再追。
+fn tray_hidden_behind(hwnd: HWND) -> bool {
     let tray = taskbar_window();
     if tray.is_null() || tray == hwnd || is_topmost(tray) {
         return false;
     }
-    window_above_within(tray, hwnd)
+    find_within(hwnd, tray, TRAY_DROP_LIMIT, |h| {
+        // SAFETY: h 是 z-order 链上的有效窗口，GW_HWNDNEXT 取它下方相邻窗口。
+        unsafe { GetWindow(h, GW_HWNDNEXT) }
+    })
+}
+
+/// 任务栏让位看门狗。
+///
+/// Explorer 会临时把任务栏降级并插到桌面宿主正上方，那里正是覆盖层所在的槽位：
+/// 整屏不透明的覆盖层于是把任务栏整条挡住，用户看到任务栏「闪」一下。
+/// 事件钩子和主循环共用同一个消息泵，重排期间会被拖住几十毫秒，轮询会漏掉这段窗口；
+/// 这里用独立线程每 2ms 比对一次 z-order，赶在下一帧合成前把覆盖层让到任务栏下方。
+fn spawn_tray_watchdog(stop: Arc<AtomicBool>, hwnd: HWND) {
+    // HWND 是指针，不能直接跨线程移动；按句柄数值传过去，线程内再还原。
+    let raw = hwnd as isize;
+    thread::spawn(move || {
+        let hwnd = raw as HWND;
+        while !stop.load(Ordering::Acquire) {
+            if tray_hidden_behind(hwnd) {
+                log("tray watchdog reinsert");
+                // SAFETY: hwnd 是本进程有效窗口；只改 z-order，不激活、不移动、不缩放。
+                unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        taskbar_window(),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                    );
+                }
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+    });
 }
 
 /// 覆盖层该插到哪个窗口下方。
@@ -564,10 +603,20 @@ pub fn reinsert(hwnd: HWND) {
     }
     // 先校正外框：CPUI 建窗后外框可能比整屏大，壁纸边缘会被裁掉。
     fit_to_screen(hwnd);
+    let tray = taskbar_window();
     let after = insert_after(hwnd);
-    // 已经正好排在目标窗口下方时不必再动，避免无意义的 z-order 变更。
-    // SAFETY: after 为有效顶层窗口或 HWND_TOP 时 GW_HWNDNEXT 返回其下方相邻窗口。
-    let placed = !after.is_null() && unsafe { GetWindow(after, GW_HWNDNEXT) } == hwnd;
+    // 已经在目标位置时不要再动：整屏窗口每做一次 z-order 变更都会让桌面整体重新合成。
+    // 判定按「目标位置」算，不用 `GetWindow(after, GW_HWNDNEXT)`：目标可能是置顶窗口，
+    // 那时覆盖层只能落到非置顶层顶端，和它的直接下方不是同一个位置，会变成每秒重排一次。
+    let placed = if after == hwnd {
+        true
+    } else if !tray.is_null() && after == tray {
+        // SAFETY: after 是任务栏，GW_HWNDNEXT 取它下方相邻窗口。
+        (unsafe { GetWindow(after, GW_HWNDNEXT) }) == hwnd
+    } else {
+        let host = desktop_host();
+        !host.is_null() && window_above_host(host) == hwnd
+    };
     log(&format!("reinsert after={after:?} placed={placed}"));
     if !placed {
         // SAFETY: hwnd 来自当前进程的有效窗口；只改 z-order，不激活、不移动、不缩放。
@@ -733,17 +782,10 @@ pub fn attach_and_watch(stop: Arc<AtomicBool>, waker: cpui::Waker) {
     let mut since = std::time::Instant::now();
     // 每秒健康检查：Explorer 重启或层级被其他程序打乱后重新插入并刷新就绪状态。
     let mut checked = std::time::Instant::now();
-    // Explorer 调整任务栏 z-order 不会给本进程发事件，只能自己看：任务栏被降级时
-    // 覆盖层必须让到它下方，否则不透明的整屏窗口会把任务栏整条挡住。
-    let mut tray_check = std::time::Instant::now();
+    // Explorer 调整任务栏 z-order 不会给本进程发事件，交给独立的看门狗线程盯着，
+    // 不能放在这个循环里：重排期间本线程会被消息泵拖住，正好漏掉任务栏被挡住的那几十毫秒。
+    spawn_tray_watchdog(Arc::clone(&stop), hwnd);
     while !stop.load(Ordering::Acquire) {
-        if tray_check.elapsed() >= Duration::from_millis(10) {
-            if cover_above_demoted_taskbar(hwnd) {
-                log("tray check hit");
-                reinsert(hwnd);
-            }
-            tray_check = std::time::Instant::now();
-        }
         // 合并窗口从第一个事件起算，之后连续到来的事件不再顺延：任务栏隐藏/恢复这类
         // 动画会连发几十毫秒的 z-order 事件，顺延式合并会把校正一直往后推。
         if NEEDS_REINSERT.swap(false, Ordering::AcqRel) && !pending {
