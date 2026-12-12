@@ -96,6 +96,9 @@ def copyright_line(crate, path):
             if re.match(r"(Copyright|\(c\)|©)", line, re.I) and len(line) < 200:
                 if re.search(r"copyright (notice|owner|holder|law|license|statement)", line, re.I):
                     continue
+                # Apache-2.0 正文里的 "(c) You must retain…"、"Licensor" 是条款原文，不是版权行。
+                if re.search(r"(you must retain|licensor|derivative works|permission notice)", line, re.I):
+                    continue
                 if "PERMISSION NOTICE" in line.upper():
                     continue
                 return line
@@ -105,7 +108,10 @@ def copyright_line(crate, path):
         ):
             return head
     authors = ", ".join(crate.get("authors") or [])
-    return authors or "（见上游仓库）"
+    if authors:
+        return authors
+    repository = crate.get("repository") or "上游仓库"
+    return f"上游未提供版权行（{repository}）"
 
 
 def license_text(path, want):
@@ -130,7 +136,19 @@ def section(title, body, note=None):
 
 
 def main():
-    metadata = json.loads(run(["cargo", "metadata", "--offline", "--format-version", "1"]))
+    metadata = json.loads(
+        run(
+            [
+                "cargo",
+                "metadata",
+                "--offline",
+                "--filter-platform",
+                TARGET,
+                "--format-version",
+                "1",
+            ]
+        )
+    )
     linked = linked_crates()
     roots = registry_dirs()
     crates = [
@@ -154,7 +172,7 @@ def main():
         "# 第三方组件声明\n",
         "ListDesk 以二进制形式链接下列开源组件。本文件列出组件、版本、许可证与版权归属，"
         "并在文末附上各组件的许可全文。分发 `ListDesk.exe` 时随附本文件与 `LICENSE`。\n",
-        "Apache-2.0 的条款与 CPUI 的商标说明另见 `CPUI-LICENSE` 与 `CPUI-NOTICE`；"
+        "Apache-2.0 的条款见下文，CPUI 的商标说明见 `CPUI-NOTICE`；"
         "本项目不修改任何上游源码，只以编译产物参与分发。\n",
         "本文件由 `tools/gen_third_party_notices.py` 生成，依赖变动后重新运行。\n",
         "## 组件清单\n",
@@ -176,6 +194,22 @@ def main():
     if mit_text is None:
         sys.exit("MIT 许可全文读取失败")
     parts.append(section("MIT License", strip_copyright(mit_text), note="各组件的版权行见上方清单。"))
+
+    apache_crate = by_key.get(("cpui", "0.1.4")) or next(
+        (v for k, v in by_key.items() if "Apache-2.0" in (v[0].get("license") or "")), None
+    )
+    if apache_crate is None:
+        sys.exit("没有可用的 Apache-2.0 许可全文来源")
+    apache_text = license_text(apache_crate[1], "LICENSE")
+    if "Apache License" not in apache_text or "Version 2.0" not in apache_text:
+        sys.exit("Apache-2.0 许可全文读取失败")
+    parts.append(
+        section(
+            "Apache License 2.0",
+            apache_text,
+            note="CPUI 的版权与商标说明见 `CPUI-NOTICE`；各组件的版权行见上方清单。",
+        )
+    )
 
     unicode_crate = by_key.get(("icu_segmenter", "2.4.0"))
     if unicode_crate:
@@ -200,11 +234,20 @@ def main():
         if text:
             parts.append(section("0BSD License", strip_copyright(text)))
 
+    # dpi 内嵌 libm，其中 musl 与 CORE-MATH 的版权行只写在随包的 LICENSE-LIBM-MIT 里。
+    dpi_crate = by_key.get(("dpi", "0.1.2"))
+    if dpi_crate:
+        libm = license_text(dpi_crate[1], "LICENSE-LIBM-MIT")
+        if not libm:
+            sys.exit("dpi 的 LICENSE-LIBM-MIT 读取失败")
+        parts.append(section("libm（dpi）附带声明", libm))
+
     parts.append(
         "\n## 说明\n\n"
-        "- 上表只包含链接进 `ListDesk.exe` 的组件；构建期工具（如 `embed-resource`）不参与分发。\n"
+        "- 上表只包含链接进 `ListDesk.exe` 的组件；构建期工具（如 `embed-resource`）与仅其他平台使用的依赖不参与分发。\n"
         "- `windows` / `windows-sys` 是微软官方发布的 Win32 绑定，按 MIT OR Apache-2.0 使用。\n"
-        "- CPUI 0.1.4（含 `cpui-icons`、`cpui-render`）为 Apache-2.0，版权与 NOTICE 见 `CPUI-NOTICE`。\n"
+        "- `harfrust` 的代码为 MIT，数据文件按 Unicode License V3 发布，全文见下文。\n"
+        "- CPUI 0.1.4（含 `cpui-icons`、`cpui-render`）为 Apache-2.0，版权见上方清单，NOTICE 见 `CPUI-NOTICE`。\n"
     )
 
     text = "\n".join(parts)
