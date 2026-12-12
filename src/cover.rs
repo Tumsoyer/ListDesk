@@ -12,20 +12,21 @@ use std::thread;
 use std::time::Duration;
 
 use windows_sys::core::BOOL;
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
 use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows_sys::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EVENT_OBJECT_REORDER, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, GWLP_WNDPROC,
-    GW_HWNDPREV, HWND_TOP, MSG, OBJID_WINDOW, PM_REMOVE, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
+    GWL_EXSTYLE, GW_HWNDNEXT, GW_HWNDPREV, HWND_TOP, MSG, OBJID_WINDOW, PM_REMOVE, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
     WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_DRAWITEM, WM_MEASUREITEM,
-    WM_WINDOWPOSCHANGING, WINDOWPOS,
+    WM_WINDOWPOSCHANGING, WINDOWPOS, WS_EX_TOPMOST,
     CallWindowProcW, DispatchMessageW, EnumWindows, FindWindowExW, FindWindowW, GetClassNameW,
-    GetCursorPos, GetSystemMetrics, GetWindow, GetWindowLongPtrW, GetWindowTextW,
-    GetWindowThreadProcessId, IsWindow, IsWindowVisible, PeekMessageW, SetWindowLongPtrW,
+    GetCursorPos, GetSystemMetrics, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextW,
+    GetWindowThreadProcessId, IsWindow, IsWindowVisible, PeekMessageW, SetPropW,
+    SetWindowLongPtrW,
     SetWindowPos,
     SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA, SystemParametersInfoW, TranslateMessage,
 };
@@ -33,22 +34,32 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 /// 覆盖窗口标题，同时作为窗口枚举的标识。
 pub const COVER_TITLE: &str = "ListDesk";
 
+/// 任务栏被降级时排在桌面宿主附近，往上找它的步数上限。
+const TRAY_SCAN_LIMIT: usize = 32;
+
 /// 找到的覆盖窗口句柄；命中后直接复用，避免每个输入帧都枚举全部顶层窗口。
 static COVER_HWND: AtomicIsize = AtomicIsize::new(0);
 
-/// 排查层级时可用 LISTDESK_COVER_LOG=1 打开临时日志。
+/// 任务栏句柄；Explorer 重启后失效，靠 `IsWindow` 检出再重新查找。
+static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
+
+/// 排查层级时可用 LISTDESK_COVER_LOG=1 打开临时日志；每行带毫秒时间戳便于对齐现象。
 fn log(message: &str) {
     use std::io::Write;
+    use std::sync::OnceLock;
+    use std::time::Instant;
+    static START: OnceLock<Instant> = OnceLock::new();
     if std::env::var_os("LISTDESK_COVER_LOG").is_none() {
         return;
     }
+    let elapsed = START.get_or_init(Instant::now).elapsed().as_millis();
     let path = std::env::temp_dir().join("listdesk-cover.log");
     if let Ok(mut file) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(path)
     {
-        let _ = writeln!(file, "{message}");
+        let _ = writeln!(file, "[{elapsed:>7}ms] {message}");
     }
 }
 /// 重排期间跳过子类中的层级改写，避免递归。
@@ -400,17 +411,134 @@ fn window_above_host(host: HWND) -> HWND {
     unsafe { GetWindow(host, GW_HWNDPREV) }
 }
 
+/// 任务栏窗口；Explorer 出现「全屏应用」时会把它降级：摘掉 `WS_EX_TOPMOST` 并排到下层。
+/// 句柄缓存下来，任务栏降级检查每隔几毫秒就要问一次，不能每次都去枚举窗口。
+fn taskbar_window() -> HWND {
+    let cached = TRAY_HWND.load(Ordering::Acquire);
+    if cached != 0 {
+        let hwnd = cached as HWND;
+        // SAFETY: 只查询句柄是否仍有效。
+        if unsafe { IsWindow(hwnd) } != 0 {
+            return hwnd;
+        }
+        TRAY_HWND.store(0, Ordering::Release);
+    }
+    let class = "Shell_TrayWnd\0".encode_utf16().collect::<Vec<_>>();
+    // SAFETY: 类名以 NUL 结尾，FindWindowW 只在调用期间读取。
+    let hwnd = unsafe { FindWindowW(class.as_ptr(), ptr::null()) };
+    if !hwnd.is_null() {
+        TRAY_HWND.store(hwnd as isize, Ordering::Release);
+    }
+    hwnd
+}
+
+fn is_topmost(hwnd: HWND) -> bool {
+    // SAFETY: hwnd 只读扩展样式。
+    unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST != 0 }
+}
+
+/// 自 `start` 往上（z-order 更高）数，`target` 是否出现在 `limit` 步以内。
+///
+/// 任务栏被降级时排在桌面宿主附近，几步就能遇到；超过上限说明它在很靠上的位置，
+/// 那里已由别的全屏窗口占着，覆盖层不该跟过去。
+fn find_within<F>(start: HWND, target: HWND, limit: usize, next: F) -> bool
+where
+    F: Fn(HWND) -> HWND,
+{
+    let mut current = start;
+    for _ in 0..limit {
+        if current.is_null() {
+            return false;
+        }
+        if current == target {
+            return true;
+        }
+        current = next(current);
+    }
+    false
+}
+
+fn window_above_within(start: HWND, target: HWND) -> bool {
+    find_within(start, target, TRAY_SCAN_LIMIT, |hwnd| {
+        // SAFETY: hwnd 是 z-order 链上的有效窗口，GW_HWNDPREV 取它上方相邻窗口。
+        unsafe { GetWindow(hwnd, GW_HWNDPREV) }
+    })
+}
+
+/// 任务栏被 Explorer 降级、且覆盖层正排在它上方时返回 true。
+///
+/// 任务栏置顶时读一次扩展样式就返回，只有它被降级才去比较 z-order，代价可以忽略。
+fn cover_above_demoted_taskbar(hwnd: HWND) -> bool {
+    let tray = taskbar_window();
+    if tray.is_null() || tray == hwnd || is_topmost(tray) {
+        return false;
+    }
+    window_above_within(tray, hwnd)
+}
+
+/// 覆盖层该插到哪个窗口下方。
+///
+/// 默认紧贴桌面宿主上方；任务栏被 Explorer 降级（不再是置顶窗口）并落在宿主附近时，
+/// 改插到任务栏下方：整屏覆盖层不透明，排在任务栏之上就会把任务栏整条挡住。
+fn insert_after(hwnd: HWND) -> HWND {
+    let host = desktop_host();
+    if host.is_null() {
+        return HWND_TOP;
+    }
+    let after = window_above_host(host);
+    let tray = taskbar_window();
+    if !tray.is_null() && tray != hwnd && !is_topmost(tray) && window_above_within(after, tray) {
+        return tray;
+    }
+    after
+}
+
+/// Explorer 判定「全屏应用」时读的窗口属性名。
+///
+/// 覆盖层铺满整屏，若不声明，Shell 会在它被激活时按全屏应用处理：撤掉任务栏的
+/// `WS_EX_TOPMOST` 并把任务栏排到覆盖层下方，任务栏被整屏覆盖层挡住，几百毫秒后才恢复。
+/// `NonRudeHWND` 让 Shell 跳过该窗口的全屏自动判定，任务栏因此不会被降级。
+const NON_RUDE_PROP: &str = "NonRudeHWND";
+
+fn non_rude_prop_name() -> Vec<u16> {
+    NON_RUDE_PROP
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+/// 声明覆盖层不是全屏应用。属性挂在 HWND 上，窗口销毁即失效；窗口显示后设置同样生效，
+/// 不必隐藏再显示，也不必每次激活重设。
+fn mark_non_rude(hwnd: HWND) {
+    let name = non_rude_prop_name();
+    // SAFETY: 属性名以 NUL 结尾，值是非零句柄；只影响 Shell 对该窗口的全屏判定。
+    let ok = unsafe { SetPropW(hwnd, name.as_ptr(), 1 as HANDLE) };
+    log(&format!("mark_non_rude hwnd={hwnd:?} ok={ok}"));
+}
+
 /// 把覆盖窗口的外框精确校正到整屏矩形。
 ///
 /// CPUI 用 `request_inner_size` 设的是客户区，无边框窗口在 192 DPI 下外框仍带约 13px 的
 /// 不可见边框，窗口会落到 `(-13,-13) 3866x2186`：壁纸四边各被裁掉 13px，任务栏一侧还会露出 13px 缝隙。
 /// 这里按物理像素重设外框，保证客户区正好等于屏幕，壁纸才能完整覆盖、四边不外扩。
+/// 外框已经正好铺满时直接返回：校正会随事件反复调用，不能每次都整窗重排。
 fn fit_to_screen(hwnd: HWND) {
     // SAFETY: 只读系统指标，无参数。
     let width = unsafe { GetSystemMetrics(SM_CXSCREEN) };
     // SAFETY: 只读系统指标，无参数。
     let height = unsafe { GetSystemMetrics(SM_CYSCREEN) };
     if width <= 0 || height <= 0 {
+        return;
+    }
+    let mut current = RECT::default();
+    // SAFETY: current 是本栈变量，GetWindowRect 只写回外框。
+    let ok = unsafe { GetWindowRect(hwnd, &mut current) };
+    if ok != 0
+        && current.left == 0
+        && current.top == 0
+        && current.right == width
+        && current.bottom == height
+    {
         return;
     }
     // SAFETY: hwnd 来自当前进程的有效窗口；按物理像素指定位置与大小。
@@ -427,20 +555,21 @@ fn fit_to_screen(hwnd: HWND) {
     }
 }
 
-/// 把覆盖窗口重新插到桌面宿主之上。由事件钩子和手动「修复桌面层级」调用。
+/// 把覆盖窗口重新插到应处的位置。由事件钩子和手动「修复桌面层级」调用。
+///
+/// 外框已经正确时 `fit_to_screen` 不动窗口，这里只做一次 z-order 调整，可以随事件反复调用。
 pub fn reinsert(hwnd: HWND) {
     if REPAIRING.swap(true, Ordering::AcqRel) {
         return;
     }
     // 先校正外框：CPUI 建窗后外框可能比整屏大，壁纸边缘会被裁掉。
     fit_to_screen(hwnd);
-    let host = desktop_host();
-    let after = if host.is_null() {
-        HWND_TOP
-    } else {
-        window_above_host(host)
-    };
-    if after != hwnd {
+    let after = insert_after(hwnd);
+    // 已经正好排在目标窗口下方时不必再动，避免无意义的 z-order 变更。
+    // SAFETY: after 为有效顶层窗口或 HWND_TOP 时 GW_HWNDNEXT 返回其下方相邻窗口。
+    let placed = !after.is_null() && unsafe { GetWindow(after, GW_HWNDNEXT) } == hwnd;
+    log(&format!("reinsert after={after:?} placed={placed}"));
+    if !placed {
         // SAFETY: hwnd 来自当前进程的有效窗口；只改 z-order，不激活、不移动、不缩放。
         unsafe {
             SetWindowPos(
@@ -472,17 +601,13 @@ unsafe extern "system" fn cover_wndproc(
     if umsg == WM_WINDOWPOSCHANGING && !REPAIRING.load(Ordering::Acquire) {
         // SAFETY: WM_WINDOWPOSCHANGING 的 lParam 按 Win32 约定指向 WINDOWPOS。
         let pos = unsafe { &mut *(lparam as *mut WINDOWPOS) };
-        let z_order_change = pos.flags & SWP_NOZORDER == 0;
-        if z_order_change {
-            let host = desktop_host();
-            if !host.is_null() {
-                let after = window_above_host(host);
-                if after == hwnd {
-                    // 已经紧贴桌面宿主上方，保持原位。
-                    pos.flags |= SWP_NOZORDER;
-                } else if pos.hwndInsertAfter != after {
-                    pos.hwndInsertAfter = after;
-                }
+        if pos.flags & SWP_NOZORDER == 0 {
+            let after = insert_after(hwnd);
+            if after == hwnd {
+                // 已经紧贴目标位置，保持原位。
+                pos.flags |= SWP_NOZORDER;
+            } else if pos.hwndInsertAfter != after {
+                pos.hwndInsertAfter = after;
             }
         }
     }
@@ -570,6 +695,8 @@ pub fn attach_and_watch(stop: Arc<AtomicBool>, waker: cpui::Waker) {
     if previous == 0 {
         return;
     }
+    // 先声明「不是全屏应用」再进入日常使用：之后任何一次激活都不会让 Explorer 降级任务栏。
+    mark_non_rude(hwnd);
     reinsert(hwnd);
     // 用真实 z-order 判定接管结果，避免「窗口可见但被原生桌面挡住」时误报就绪。
     let mut ready = false;
@@ -606,8 +733,20 @@ pub fn attach_and_watch(stop: Arc<AtomicBool>, waker: cpui::Waker) {
     let mut since = std::time::Instant::now();
     // 每秒健康检查：Explorer 重启或层级被其他程序打乱后重新插入并刷新就绪状态。
     let mut checked = std::time::Instant::now();
+    // Explorer 调整任务栏 z-order 不会给本进程发事件，只能自己看：任务栏被降级时
+    // 覆盖层必须让到它下方，否则不透明的整屏窗口会把任务栏整条挡住。
+    let mut tray_check = std::time::Instant::now();
     while !stop.load(Ordering::Acquire) {
-        if NEEDS_REINSERT.swap(false, Ordering::AcqRel) {
+        if tray_check.elapsed() >= Duration::from_millis(10) {
+            if cover_above_demoted_taskbar(hwnd) {
+                log("tray check hit");
+                reinsert(hwnd);
+            }
+            tray_check = std::time::Instant::now();
+        }
+        // 合并窗口从第一个事件起算，之后连续到来的事件不再顺延：任务栏隐藏/恢复这类
+        // 动画会连发几十毫秒的 z-order 事件，顺延式合并会把校正一直往后推。
+        if NEEDS_REINSERT.swap(false, Ordering::AcqRel) && !pending {
             pending = true;
             since = std::time::Instant::now();
         }
@@ -655,6 +794,33 @@ pub fn attach_and_watch(stop: Arc<AtomicBool>, waker: cpui::Waker) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn non_rude_prop_name_is_the_documented_shell_property() {
+        // Shell 只认这个字面量；拼错会静默退回全屏自动判定，任务栏又开始闪。
+        assert_eq!(NON_RUDE_PROP, "NonRudeHWND");
+        let wide = non_rude_prop_name();
+        assert_eq!(wide.last(), Some(&0));
+        assert_eq!(wide.len(), NON_RUDE_PROP.len() + 1);
+        assert_eq!(String::from_utf16(&wide[..wide.len() - 1]).unwrap(), NON_RUDE_PROP);
+    }
+
+    #[test]
+    fn find_within_honours_the_scan_limit() {
+        // z-order 链：1 在最上，依次往下到 4，4 之上没有窗口。
+        let chain = [1 as HWND, 2 as HWND, 3 as HWND, 4 as HWND];
+        let next = |h: HWND| {
+            let idx = chain.iter().position(|&w| w == h).unwrap();
+            if idx + 1 < chain.len() { chain[idx + 1] } else { ptr::null_mut() }
+        };
+        assert!(find_within(chain[0], chain[2], 3, next));
+        // 步数不够时不跟过去：任务栏离得太远说明它上面还压着别的窗口。
+        assert!(!find_within(chain[0], chain[2], 2, next));
+        assert!(find_within(chain[2], chain[2], 1, next));
+        assert!(!find_within(chain[0], 9 as HWND, 4, next));
+        // 链到顶还没命中就停下，不会越界。
+        assert!(!find_within(chain[3], 9 as HWND, 8, next));
+    }
 
     #[test]
     fn physical_screen_converts_to_logical_size() {

@@ -82,11 +82,30 @@ CPUI 0.1.4 没有公开窗口句柄、显示器 API、系统托盘、全局热�
   `sync_work_rect` 换成逻辑矩形）。任务栏在上下左右任意一边时，偏移落在对应方向，
   列数与行数按可用宽高算；`relayout` 把从 `(0,0)` 起算的布局整体平移到工作区左上角。
 - **层级**：不用 `WS_EX_TOPMOST`。子类拦截 `WM_WINDOWPOSCHANGING`，把请求的插入位置改成
-  「桌面宿主上方紧邻的窗口之后」；已经正确时保留 `SWP_NOZORDER`。
+  `insert_after` 给出的窗口；已经正确时保留 `SWP_NOZORDER`。
+- **不声明全屏应用**：覆盖层铺满整屏，Shell 会按全屏应用处理它：激活时撤掉任务栏的
+  `WS_EX_TOPMOST` 并把任务栏排到覆盖层下方，整屏覆盖层于是把任务栏整条挡住。
+  `attach_and_watch` 在安装子类后调用 `SetPropW(hwnd, L"NonRudeHWND", 1)`，声明它不是全屏窗口，
+  Shell 跳过对它的全屏自动判定，任务栏不再被降级。属性挂在 HWND 上，显示之后设置同样生效，
+  不必隐藏再显示，Explorer 重启后也不必重设。
+- **插入位置**：`insert_after` 默认返回「桌面宿主上方紧邻的窗口」；任务栏被 Shell 因别的原因
+  （开始菜单、显示桌面预览）降级、不再是置顶窗口且仍排在宿主附近时，改返回任务栏本身，
+  覆盖层插到任务栏下方，不透明的整屏窗口不会挡住它。向上找任务栏有步数上限，
+  任务栏离得太远说明它上面还压着别的窗口，此时不跟过去。
 - **宿主发现**：先找 Progman 下的 `SHELLDLL_DefView`；找不到再枚举 WorkerW。
   Win32 的 `SetWindowPos(hwnd, insert_after, …)` 是把窗口放到 `insert_after` 下方，方向不能反。
 - **事件驱动**：`SetWinEventHook` 监听前台切换、最小化结束与 z-order 变化，
   只置位 `NEEDS_REINSERT`，由钩子线程合并后执行 `reinsert`；另有一秒级自检兜底。
+  合并窗口从第一个事件起算，之后到来的事件不再顺延：任务栏隐藏与恢复会连发几十毫秒的
+  z-order 事件，顺延式合并会把校正一直往后推，直到动画结束才动。
+- **任务栏让位检查**：Explorer 调整任务栏自身的 z-order 不给本进程发事件
+  （实测整个开合开始菜单过程只收到一次 `EVENT_OBJECT_REORDER`），钩子线程每 10ms 读一次
+  任务栏的扩展样式（句柄缓存，Explorer 重启后由 `IsWindow` 检出再查），只在任务栏已降级时
+  沿 z-order 链往上找覆盖层，找到就 `reinsert` 让它让到任务栏下方。
+  桌面单击这条路径不会触发降级，这里只是覆盖 Explorer 自己的降级时机。
+- **外框校正只在必要时**：`fit_to_screen` 先比对当前外框，已经正好铺满整屏就直接返回；
+  `reinsert` 在已经就位时也不调 `SetWindowPos`，因此它可以被上面的高频检查反复调用，
+  不会引起整窗重排。
 - **坐标**：CPUI 用逻辑像素，系统指标与鼠标位置是物理像素。
   `cover::dpi_scale()` / `window_dpi_scale()` 读取 DPI；`logical_to_screen` 用 `ClientToScreen`
   转物理；`cursor_position` 用 `GetCursorPos` + `ScreenToClient` 转回逻辑。
@@ -241,7 +260,8 @@ cargo build --release --offline
 
 ## 调试
 
-- 层级：`LISTDESK_COVER_LOG=1`，日志写 `%TEMP%\listdesk-cover.log`。
+- 层级：`LISTDESK_COVER_LOG=1`，日志写 `%TEMP%\listdesk-cover.log`，每行带毫秒时间戳，
+  记录接管、`NonRudeHWND` 设置、每次 `reinsert` 的插入目标与任务栏让位检查的命中。
 - 键盘与剪贴板链路：`%TEMP%\listdesk-actions.log`，只记动作，不记输入文本。
 - 菜单绘制：`LISTDESK_MENU_LOG=1`，日志写 `%TEMP%\listdesk-menu.log`。
 - 代码里 `#![allow(unsafe_code)]` 只开在 Win32 模块；新增 unsafe 尽量收在模块内的小函数，
