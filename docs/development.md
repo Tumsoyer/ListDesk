@@ -65,6 +65,7 @@ CPUI 0.1.4 没有公开窗口句柄、显示器 API、系统托盘、全局热�
 | `wallpaper.rs` | 壁纸路径、GDI+ 解码与缩放、注册表变化监视 |
 | `tray.rs` | `Shell_NotifyIcon`、托盘菜单、自绘气泡、二次启动通知 |
 | `autostart.rs` | 当前用户 Run 项的读取与写入、启动应用禁用标记的兼容 |
+| `bandizip.rs` | 检出 Bandizip、入口判定、压缩包命名，启动它压缩或解压，不跟踪结果 |
 | `settings.rs` | 进程内设置与三档图标常量 |
 | `single_instance.rs` | 会话级命名互斥体 |
 | `menu_lab.rs` | 调试用菜单实验台，只在调试构建编译、由 `--menu-lab` 启动 |
@@ -156,6 +157,11 @@ CPUI 0.1.4 没有公开窗口句柄、显示器 API、系统托盘、全局热�
   改名、删除、撤销 / 重做、粘贴、新建与拖入都在入口检查写开关，关闭时直接返回。
 - **拖入**：CPUI 的拖放落到 `pending_drops`，写开关打开时复制到桌面目录，同名追加序号。
 - **新建文档**：使用内置空白模板生成文本文档、Word、Excel、PowerPoint 文件，不依赖 Office。
+- **Bandizip**：只负责启动它，本进程不压缩任何数据。安装目录取自 `HKLM` / `HKCU` 的
+  `Software\Bandizip` 下 `ProgramFolder`，命令入口按 `Bandizip.exe`、`bc.exe`、`bz.exe`
+  依次探测；压缩用 `c`，目标名在弹菜单时算好并写进菜单文字，解压用 `x -target:auto`。
+  子进程固定工作目录、`CREATE_NO_WINDOW`、stdout/stderr 置空，启动后不等待，也不依据退出码
+  回报结果。
 
 ## 菜单系统
 

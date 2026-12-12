@@ -4,6 +4,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod autostart;
+mod bandizip;
 mod clipboard;
 mod cover;
 mod ctxmenu;

@@ -1,6 +1,6 @@
 //! CPUI 应用：常驻后台，首帧打开桌面覆盖窗口，绘制并转发桌面交互。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -10,6 +10,7 @@ use cpui::{
     Waker, Window,
 };
 
+use crate::bandizip;
 use crate::clipboard;
 use crate::cover;
 use crate::ctxmenu::{self, Action};
@@ -38,6 +39,16 @@ struct HoverState {
     shown: bool,
     /// 重命名等编辑态暂停提示。
     paused: bool,
+}
+
+/// 空白处按住左键拖出的选框。`moved` 为假时只是候选：没动起来的按下仍按单击处理。
+struct Marquee {
+    anchor: (f32, f32),
+    current: (f32, f32),
+    /// 按 Ctrl 拖动时记住按下前的选择，命中项并入它。
+    base: Vec<usize>,
+    additive: bool,
+    moved: bool,
 }
 
 /// 轻量动作日志，便于在真机上定位键盘与剪贴板链路问题；只记动作，不记输入文本。
@@ -215,6 +226,7 @@ pub struct DesktopApp {
     selected: Option<usize>,
     selection: Vec<usize>,
     selection_anchor: Option<usize>,
+    marquee: Option<Marquee>,
     renaming: Option<(usize, String)>,
     pending_click: Option<(f32, f32, bool, bool)>,
     pending_right_click: Option<(f32, f32)>,
@@ -277,6 +289,7 @@ impl DesktopApp {
             selected: None,
             selection: Vec::new(),
             selection_anchor: None,
+            marquee: None,
             renaming: None,
             pending_click: None,
             pending_right_click: None,
@@ -356,6 +369,8 @@ impl DesktopApp {
     }
 
     fn relayout(&mut self) {
+        // 布局重排后旧坐标失效，进行中的框选直接作废。
+        self.marquee = None;
         self.sync_work_rect();
         let area = (self.work_rect.w, self.work_rect.h);
         let origin = (self.work_rect.x, self.work_rect.y);
@@ -418,6 +433,7 @@ impl DesktopApp {
             self.settings.sort,
             self.settings.descending,
         );
+        self.marquee = None;
         self.clear_selection();
         self.renaming = None;
         self.rename_dragging = false;
@@ -498,6 +514,43 @@ impl DesktopApp {
             self.selected = Some(0);
         }
         self.selection_anchor = Some(0);
+    }
+
+    /// 框选：拖动超过 4px 才生效，之后按矩形重算；Ctrl 拖动把命中项并入按下前的选择。
+    fn drag_marquee(&mut self, pointer: (f32, f32)) {
+        let Some(marquee) = self.marquee.as_mut() else {
+            return;
+        };
+        marquee.current = pointer;
+        if !marquee.moved {
+            let (dx, dy) = (pointer.0 - marquee.anchor.0, pointer.1 - marquee.anchor.1);
+            if dx * dx + dy * dy < 16.0 {
+                return;
+            }
+            marquee.moved = true;
+        }
+        let anchor = marquee.anchor;
+        let base = marquee.base.clone();
+        let hits = layout::marquee_hits(&self.tiles, anchor, pointer);
+        self.selection = base;
+        for index in hits {
+            if !self.selection.contains(&index) {
+                self.selection.push(index);
+            }
+        }
+        self.selection.sort_unstable();
+        self.selected = self.selection.last().copied();
+        self.selection_anchor = self.selected;
+    }
+
+    /// 抬起：拖动过就保留结果；在空白处只是 Ctrl+单击时清空，与原来的行为一致。
+    fn finish_marquee(&mut self) {
+        let Some(marquee) = self.marquee.take() else {
+            return;
+        };
+        if !marquee.moved && marquee.additive {
+            self.clear_selection();
+        }
     }
 
     fn selected_paths(&self) -> Vec<PathBuf> {
@@ -1068,6 +1121,12 @@ impl DesktopApp {
         // 只有可写、有文件剪贴板，且没有因「刷新」失效时才提供「粘贴」。
         let can_paste =
             self.settings.write && !self.paste_invalidated() && clipboard::files().is_some();
+        // 只有可写时才给 Bandizip 入口：压缩与解压都会往桌面写文件。
+        let bandizip_entry = if self.settings.write && !background {
+            self.bandizip_entry()
+        } else {
+            None
+        };
         let action = ctxmenu::show(
             &path,
             background,
@@ -1080,6 +1139,7 @@ impl DesktopApp {
             !self.redo_delete.is_empty(),
             can_paste,
             self.selection.len() > 1,
+            bandizip_entry,
             position,
         );
         action_log(&format!("menu_action={action:?}"));
@@ -1115,6 +1175,8 @@ impl DesktopApp {
                 }
             }
             Action::Delete => self.delete_selection(false, true),
+            Action::BandizipCompress(target) => self.bandizip_compress(&target),
+            Action::BandizipExtract => self.bandizip_extract(),
             Action::UndoDelete => self.undo_delete(),
             Action::RedoDelete => self.redo_delete(),
             Action::SetIconSize(size) => self.apply_icon_size(size),
@@ -1209,7 +1271,12 @@ impl DesktopApp {
                 if ctrl {
                     match hit {
                         Some(index) => self.toggle_selection(index),
-                        None => self.clear_selection(),
+                        // Ctrl+空白单击清空；Ctrl+拖动框选时保留原选择当累加底，抬起再决定。
+                        None => {
+                            if !self.marquee.as_ref().is_some_and(|marquee| marquee.additive) {
+                                self.clear_selection();
+                            }
+                        }
                     }
                     self.last_click = None;
                 } else if shift {
@@ -1384,7 +1451,10 @@ impl DesktopApp {
                 Key::Cut => self.copy_selected(true),
                 Key::F2 => self.start_rename(),
                 Key::F5 => self.refresh(),
-                Key::Escape => self.clear_selection(),
+                Key::Escape => {
+                    self.marquee = None;
+                    self.clear_selection();
+                }
                 _ => {}
             }
         }
@@ -1404,6 +1474,51 @@ impl DesktopApp {
         }
     }
 
+    /// 交给 Bandizip 的选中项：含虚拟项时不提供入口，避免只处理一部分。
+    fn handoff_paths(&self) -> Option<Vec<PathBuf>> {
+        let mut paths = Vec::with_capacity(self.selection.len());
+        for index in &self.selection {
+            let item = self.items.get(*index)?;
+            if item.path.to_string_lossy().starts_with("::") {
+                return None;
+            }
+            paths.push(item.path.clone());
+        }
+        (!paths.is_empty()).then_some(paths)
+    }
+
+    /// 检出 Bandizip 才给入口；单个压缩包是「解压」，其余是「压缩」。
+    fn bandizip_entry(&self) -> Option<bandizip::Entry> {
+        if !bandizip::installed() {
+            return None;
+        }
+        bandizip::entry_for(&self.handoff_paths()?)
+    }
+
+    fn bandizip_compress(&self, target: &Path) {
+        let Some(paths) = self.handoff_paths() else {
+            return;
+        };
+        match bandizip::compress(&paths, target) {
+            Ok(()) => action_log(&format!(
+                "bandizip_compress target={} paths={}",
+                target.display(),
+                paths.len()
+            )),
+            Err(error) => action_log(&format!("bandizip_compress_fail error={error}")),
+        }
+    }
+
+    fn bandizip_extract(&self) {
+        let Some(path) = self.handoff_paths().and_then(|paths| paths.into_iter().next()) else {
+            return;
+        };
+        match bandizip::extract(&path) {
+            Ok(()) => action_log(&format!("bandizip_extract path={}", path.display())),
+            Err(error) => action_log(&format!("bandizip_extract_fail error={error}")),
+        }
+    }
+
     fn show_properties(&self) {
         let Some(index) = self.selected else {
             return;
@@ -1418,9 +1533,10 @@ impl DesktopApp {
 
 impl App for DesktopApp {
     fn ui(&mut self, ui: &mut Ui<'_>) {
-        // 编辑态暂停悬停提示，避免改名输入框旁突然弹出黄框。
+        // 编辑态与框选进行中暂停悬停提示，避免提示框跟着拖动跳。
         if let Ok(mut state) = self.hover.lock() {
-            let paused = self.renaming.is_some();
+            let paused = self.renaming.is_some()
+                || self.marquee.as_ref().is_some_and(|marquee| marquee.moved);
             if paused != state.paused {
                 state.paused = paused;
                 if paused {
@@ -1461,12 +1577,31 @@ impl App for DesktopApp {
         let input = ui.input();
         if input.pressed {
             let pointer = ui.pointer().or_else(cover::cursor_position);
+            // 上一次拖动没收到抬起时（例如在窗口外松开），按下的这一下先作废旧选框。
+            self.marquee = None;
             if let Some(pointer) = pointer {
                 if self.rename_caret_at(pointer).is_some() {
                     // 按在重命名框里：交给 process_input 开始拖选。
                     self.pending_rename_press = Some(pointer);
                 } else {
                     self.pending_click = Some((pointer.0, pointer.1, input.command, input.shift));
+                    // 空白处按下先记候选：真的拖出 4px 才算框选，Shift 不参与。
+                    if self.renaming.is_none()
+                        && !input.shift
+                        && layout::hit_test(&self.tiles, pointer).is_none()
+                    {
+                        self.marquee = Some(Marquee {
+                            anchor: pointer,
+                            current: pointer,
+                            base: if input.command {
+                                self.selection.clone()
+                            } else {
+                                Vec::new()
+                            },
+                            additive: input.command,
+                            moved: false,
+                        });
+                    }
                 }
             }
         }
@@ -1474,11 +1609,19 @@ impl App for DesktopApp {
             && let Some(pointer) = ui.pointer().or_else(cover::cursor_position)
         {
             self.pending_rename_move = Some(pointer);
+            self.drag_marquee(pointer);
         }
         if input.released {
             self.pending_rename_release = true;
+            if self.marquee.is_some() {
+                if let Some(pointer) = ui.pointer().or_else(cover::cursor_position) {
+                    self.drag_marquee(pointer);
+                }
+                self.finish_marquee();
+            }
         }
         if input.secondary {
+            self.marquee = None;
             let pointer = ui.pointer().or_else(cover::cursor_position);
             if let Some(pointer) = pointer {
                 self.pending_right_click = Some(pointer);
@@ -1781,6 +1924,28 @@ impl App for DesktopApp {
                 self.rename_hit = Some((Rect::new(text_x, box_y, box_width, box_height), offsets));
             }
         }
+        if let Some(marquee) = &self.marquee
+            && marquee.moved
+        {
+            let left = marquee.anchor.0.min(marquee.current.0);
+            let right = marquee.anchor.0.max(marquee.current.0);
+            let top = marquee.anchor.1.min(marquee.current.1);
+            let bottom = marquee.anchor.1.max(marquee.current.1);
+            let (width, height) = (right - left, bottom - top);
+            if width > 0.0 && height > 0.0 {
+                // 与系统接近的浅色选框：极淡填充 + 1 物理像素边，深色壁纸上也看得清。
+                let px = 1.0 / frame.scale();
+                frame.rect(
+                    Rect::new(left, top, width, height),
+                    Color::hex(0xffffff).alpha(0.10),
+                );
+                let edge = Color::hex(0xffffff).alpha(0.60);
+                frame.rect(Rect::new(left, top, width, px), edge);
+                frame.rect(Rect::new(left, bottom - px, width, px), edge);
+                frame.rect(Rect::new(left, top, px, height), edge);
+                frame.rect(Rect::new(right - px, top, px, height), edge);
+            }
+        }
         self.draw_hover_tip(frame, rect);
         self.painted
             .store(true, std::sync::atomic::Ordering::Release);
@@ -1905,6 +2070,62 @@ mod tests {
         assert_eq!(hit_targets(&targets, (108.0, 20.0)), None);
         assert_eq!(hit_targets(&targets, (50.0, 76.0)), None);
         assert_eq!(hit_targets(&[], (50.0, 20.0)), None);
+    }
+
+    #[test]
+    fn marquee_drag_selects_the_tiles_it_touches() {
+        let mut app = app();
+        let first = app.tiles[0];
+        let last = *app.tiles.last().unwrap();
+        let start = (first.x + 1.0, first.y + 1.0);
+        app.marquee = Some(Marquee {
+            anchor: start,
+            current: start,
+            base: Vec::new(),
+            additive: false,
+            moved: false,
+        });
+        // 不到 4px 仍算单击，不产生框选。
+        app.drag_marquee((start.0 + 2.0, start.1 + 2.0));
+        assert!(app.selection.is_empty());
+        assert!(!app.marquee.as_ref().unwrap().moved);
+
+        app.drag_marquee((last.x + last.width - 1.0, last.y + last.height - 1.0));
+        assert!(app.marquee.as_ref().unwrap().moved);
+        assert!(app.is_selected(first.index));
+        assert!(app.is_selected(last.index));
+        assert_eq!(app.selected, Some(last.index));
+
+        app.finish_marquee();
+        assert!(app.marquee.is_none());
+        assert_eq!(app.selection.len(), 2);
+    }
+
+    #[test]
+    fn ctrl_marquee_adds_to_the_existing_selection() {
+        let mut app = app();
+        app.select_only(Some(0));
+        let last = *app.tiles.last().unwrap();
+        app.marquee = Some(Marquee {
+            anchor: (last.x + 1.0, last.y + 1.0),
+            current: (last.x + 1.0, last.y + 1.0),
+            base: app.selection.clone(),
+            additive: true,
+            moved: false,
+        });
+        app.drag_marquee((last.x + last.width - 1.0, last.y + last.height - 1.0));
+        assert_eq!(app.selection, vec![0, 1]);
+
+        // Ctrl+空白单击（没有拖起来）抬起后仍然清空选择。
+        app.marquee = Some(Marquee {
+            anchor: (last.x + 1.0, last.y + 1.0),
+            current: (last.x + 1.0, last.y + 1.0),
+            base: app.selection.clone(),
+            additive: true,
+            moved: false,
+        });
+        app.finish_marquee();
+        assert!(app.selection.is_empty());
     }
 
     #[test]

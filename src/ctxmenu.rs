@@ -6,7 +6,7 @@
 
 #![allow(unsafe_code)]
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -16,6 +16,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MessageBoxW, PostMessageW, SW_SHOWNORMAL, SetForegroundWindow, TPM_NONOTIFY, TPM_RETURNCMD,
     TPM_RIGHTBUTTON, TrackPopupMenu, WM_NULL,
 };
+use crate::bandizip;
 use crate::clipboard;
 use crate::menu_owner;
 use crate::settings::{IconSize, SortKey};
@@ -42,6 +43,10 @@ pub enum Action {
     SetIconSize(IconSize),
     SetSort(SortKey),
     SetSortOrder(bool),
+    /// 交给已安装的 Bandizip 压缩：目标文件在弹菜单时定下，菜单文字就是它。
+    BandizipCompress(PathBuf),
+    /// 交给 Bandizip 的「自动解压」。
+    BandizipExtract,
 }
 
 const CMD_QUIT: usize = 0x8001;
@@ -57,6 +62,8 @@ const CMD_ITEM_DELETE: usize = 0x8015;
 const CMD_ITEM_PROPERTIES: usize = 0x8016;
 const CMD_ITEM_COPY_PATH: usize = 0x8017;
 const CMD_EMPTY_RECYCLE_BIN: usize = 0x8018;
+const CMD_BANDIZIP_COMPRESS: usize = 0x8019;
+const CMD_BANDIZIP_EXTRACT: usize = 0x801a;
 const CMD_SIZE_SMALL: usize = 0x8020;
 const CMD_SIZE_MEDIUM: usize = 0x8021;
 const CMD_SIZE_LARGE: usize = 0x8022;
@@ -89,6 +96,7 @@ pub fn show(
     can_redo: bool,
     can_paste: bool,
     multi: bool,
+    bandizip_entry: Option<bandizip::Entry>,
     position: Option<(f32, f32)>,
 ) -> Action {
     if background {
@@ -104,7 +112,7 @@ pub fn show(
             position,
         )
     } else {
-        show_item_menu(path, owner, writable, multi, position)
+        show_item_menu(path, owner, writable, multi, bandizip_entry, position)
     }
 }
 
@@ -113,6 +121,7 @@ fn show_item_menu(
     owner: HWND,
     writable: bool,
     multi: bool,
+    bandizip_entry: Option<bandizip::Entry>,
     position: Option<(f32, f32)>,
 ) -> Action {
     // SAFETY: menu 由本函数创建并在返回前销毁。
@@ -131,6 +140,11 @@ fn show_item_menu(
         menu_owner::add_item(raw, CMD_ITEM_RUNAS, "以管理员身份运行", false, false);
     }
     menu_owner::add_item(raw, CMD_ITEM_COPY_PATH, "复制路径", false, false);
+    // 交给 Bandizip 的入口：只在检出安装时出现，压缩那条直接写目标文件名。
+    let bandizip_target = match &bandizip_entry {
+        Some(bandizip::Entry::Compress(target)) => Some(target.clone()),
+        _ => None,
+    };
     if writable {
         menu_owner::add_separator(raw);
         menu_owner::add_item(raw, CMD_ITEM_CUT, "剪切", false, false);
@@ -140,6 +154,15 @@ fn show_item_menu(
             menu_owner::add_item(raw, CMD_ITEM_RENAME, "重命名", false, false);
         }
         menu_owner::add_item(raw, CMD_ITEM_DELETE, "删除", false, false);
+        // 压缩 / 自动解压那一条。
+        if let Some(entry) = &bandizip_entry {
+            menu_owner::add_separator(raw);
+            let id = match entry {
+                bandizip::Entry::Compress(_) => CMD_BANDIZIP_COMPRESS,
+                bandizip::Entry::Extract => CMD_BANDIZIP_EXTRACT,
+            };
+            menu_owner::add_item(raw, id, &entry.label(), false, false);
+        }
     }
     menu_owner::add_separator(raw);
     menu_owner::add_item(raw, CMD_ITEM_PROPERTIES, "属性", false, false);
@@ -172,6 +195,8 @@ fn show_item_menu(
         CMD_ITEM_COPY => Action::Copy,
         CMD_ITEM_RENAME => Action::Rename,
         CMD_ITEM_DELETE => Action::Delete,
+        CMD_BANDIZIP_COMPRESS => bandizip_target.map_or(Action::None, Action::BandizipCompress),
+        CMD_BANDIZIP_EXTRACT => Action::BandizipExtract,
         CMD_ITEM_PROPERTIES => {
             shell_items::properties(path, owner.0);
             Action::None
