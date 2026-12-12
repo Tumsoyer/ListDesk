@@ -33,7 +33,7 @@ impl Entry {
                     .file_name()
                     .map(|name| name.to_string_lossy().into_owned())
                     .unwrap_or_default();
-                format!("压缩 {name}")
+                format!("压缩为 {name}")
             }
             Entry::Extract => "自动解压".to_owned(),
         }
@@ -241,7 +241,7 @@ mod tests {
     #[test]
     fn labels_name_the_target_or_say_auto_extract() {
         let compress = Entry::Compress(PathBuf::from("C:/no-such-dir/桌面.zip"));
-        assert_eq!(compress.label(), "压缩 桌面.zip");
+        assert_eq!(compress.label(), "压缩为 桌面.zip");
         assert_eq!(Entry::Extract.label(), "自动解压");
     }
 
